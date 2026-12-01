@@ -1505,18 +1505,153 @@ def _poll_job_until_done(
         time.sleep(min(max(poll_ms, 1) / 1000.0, max(0.01, deadline - time.monotonic())))
 
 
+_JOB_STATUSES = ("queued", "running", "succeeded", "failed", "cancelled", "expired")
+_MAX_JOB_LOG_PAGES = 100
+
+
+def _format_job_list_line(item: dict[str, object]) -> str:
+    job_id = str(item.get("id") or "")
+    status = str(item.get("status") or "unknown")
+    created_at = str(item.get("created_at") or "")
+    detail = ""
+    result = item.get("result")
+    err = item.get("error")
+    if status == "succeeded" and isinstance(result, dict):
+        detail = str(result.get("filename") or result.get("media_type") or "")
+    elif isinstance(err, dict) and err.get("code"):
+        detail = str(err["code"])
+    elif item.get("attempts") is not None:
+        detail = f"attempts={item['attempts']}"
+    parts = [job_id, status, created_at]
+    if detail:
+        parts.append(detail)
+    return "\t".join(parts)
+
+
+def _format_job_log_line(entry: dict[str, object]) -> str:
+    created_at = str(entry.get("created_at") or "")
+    level = str(entry.get("level") or "info").upper()
+    event = str(entry.get("event") or "")
+    message = str(entry.get("message") or "")
+    prefix = f"{created_at} [{level}]" if created_at else f"[{level}]"
+    if event:
+        return f"{prefix} {event}: {message}"
+    return f"{prefix} {message}"
+
+
+def _fetch_job_logs_page(
+    *,
+    root: str,
+    encoded_job_id: str,
+    headers: dict[str, str],
+    after: int | None,
+    timeout: float,
+) -> dict[str, object]:
+    params: dict[str, object] = {"limit": 200}
+    if after is not None:
+        params["after"] = after
+    resp = open_response(
+        root + f"/v1/jobs/{encoded_job_id}/logs?" + urlencode(params),
+        method="GET",
+        payload=None,
+        headers=headers,
+        timeout=timeout,
+    )
+    try:
+        return _read_json(resp)
+    finally:
+        resp.close()
+
+
+def _drain_job_logs(
+    *,
+    root: str,
+    encoded_job_id: str,
+    headers: dict[str, str],
+    after: int | None,
+    deadline: float,
+    retry_429: bool = False,
+    poll_ms: int = 1500,
+) -> tuple[list[dict[str, object]], str, int | None, bool]:
+    collected: list[dict[str, object]] = []
+    cursor = after
+    status = ""
+    webhook_pending = False
+    pages = 0
+    while pages < _MAX_JOB_LOG_PAGES:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CaptureError("Timed out waiting for async job logs.")
+        try:
+            doc = _fetch_job_logs_page(
+                root=root,
+                encoded_job_id=encoded_job_id,
+                headers=headers,
+                after=cursor,
+                timeout=min(30.0, remaining),
+            )
+        except CaptureError as exc:
+            if not retry_429 or exc.status != 429:
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CaptureError("Timed out waiting for async job logs.") from exc
+            wait_s = max(
+                0.05,
+                exc.retry_after if exc.retry_after is not None else max(poll_ms / 1000.0, 1.0),
+            )
+            if wait_s >= remaining:
+                raise
+            time.sleep(wait_s)
+            continue
+        pages += 1
+        if doc.get("status"):
+            status = str(doc["status"])
+        webhook_pending = bool(doc.get("webhook_pending"))
+        page_entries = doc.get("logs") if isinstance(doc.get("logs"), list) else []
+        valid_entries = [entry for entry in page_entries if isinstance(entry, dict)]
+        collected.extend(valid_entries)
+        raw_next = doc.get("next_after")
+        next_cursor = raw_next if isinstance(raw_next, int) and not isinstance(raw_next, bool) else None
+        if next_cursor is None and valid_entries:
+            last_seq = valid_entries[-1].get("seq")
+            if isinstance(last_seq, int) and not isinstance(last_seq, bool):
+                next_cursor = last_seq
+        has_more = bool(doc.get("has_more"))
+        if next_cursor is not None and (cursor is None or next_cursor > cursor):
+            cursor = next_cursor
+        else:
+            break
+        if not has_more or not valid_entries or time.monotonic() >= deadline:
+            break
+    return collected, status, cursor, webhook_pending
+
+
 def cmd_job(argv: list[str]) -> int:
     parser = CaptureParser(
         prog="vipercapture job",
-        description="Inspect, cancel, or download async render jobs (/v1/jobs).",
+        description="List, inspect, read logs for, cancel, or download async render jobs (/v1/jobs).",
     )
     sub = parser.add_subparsers(dest="action", required=True)
+
+    p_list = sub.add_parser("list", help="List recent async render jobs.")
+    p_list.add_argument("--limit", type=int, default=50, help="Max jobs to return (1-100).")
+    p_list.add_argument("--after", help="Pagination cursor.")
+    p_list.add_argument("--status", choices=_JOB_STATUSES, help="Filter by job status.")
+    _add_common_client_flags(p_list, include_timeout=True)
 
     p_status = sub.add_parser("status", help="Get async job status.")
     p_status.add_argument("job_id", help="Job UUID.")
     p_status.add_argument("--wait", action="store_true", help="Poll until the job finishes.")
     p_status.add_argument("--poll-ms", type=int, default=500, help="Poll interval in milliseconds.")
     _add_common_client_flags(p_status, include_timeout=True)
+
+    p_logs = sub.add_parser("logs", help="Read or follow logs for a single async job.")
+    p_logs.add_argument("job_id", help="Job UUID.")
+    p_logs.add_argument("-n", "--lines", type=int, default=0, help="Show only the last N log entries (0 for all).")
+    p_logs.add_argument("-f", "--follow", action="store_true", help="Follow log entries until the job finishes or Ctrl+C.")
+    p_logs.add_argument("--poll-ms", type=int, default=1500, help="Poll interval in milliseconds with --follow.")
+    _add_common_client_flags(p_logs, include_timeout=True)
 
     p_cancel = sub.add_parser("cancel", help="Cancel a queued or running async job.")
     p_cancel.add_argument("job_id", help="Job UUID.")
@@ -1530,7 +1665,11 @@ def cmd_job(argv: list[str]) -> int:
     _add_common_client_flags(p_dl, include_timeout=True)
 
     args = parser.parse_args(argv)
-    if args.action in {"status", "download"} and (args.poll_ms < 1 or args.poll_ms > 2_147_483_647):
+    if args.action == "list" and not (1 <= args.limit <= 100):
+        return fail("--limit must be between 1 and 100.", exit_code=2)
+    if args.action == "logs" and args.lines < 0:
+        return fail("--lines must be 0 or greater.", exit_code=2)
+    if args.action in {"status", "download", "logs"} and (args.poll_ms < 1 or args.poll_ms > 2_147_483_647):
         return fail("--poll-ms must be between 1 and 2147483647.", exit_code=2)
     load_local_env()
     try:
@@ -1538,15 +1677,124 @@ def cmd_job(argv: list[str]) -> int:
     except ValueError as exc:
         return fail(str(exc), exit_code=2)
 
-    encoded = quote(args.job_id.strip(), safe="")
+    job_id = args.job_id.strip() if hasattr(args, "job_id") else ""
+    if args.action != "list" and not job_id:
+        return fail("Job UUID is required.", exit_code=2)
+    encoded = quote(job_id, safe="")
     try:
         started = ensure_server(args)
         headers = _auth_headers(args, started_server=started)
+        if args.action == "list":
+            params: dict[str, object] = {"limit": args.limit}
+            if args.after:
+                params["after"] = args.after
+            if args.status:
+                params["status"] = args.status
+            resp = open_response(
+                root + "/v1/jobs?" + urlencode(params),
+                method="GET",
+                payload=None,
+                headers=headers,
+                timeout=args.request_timeout,
+            )
+            try:
+                doc = _read_json(resp)
+            finally:
+                resp.close()
+            if args.json:
+                _emit_json({"ok": True, **doc})
+            else:
+                jobs = doc.get("jobs") if isinstance(doc.get("jobs"), list) else []
+                if not jobs:
+                    write_line(sys.stdout, "No jobs found.")
+                else:
+                    for item in jobs:
+                        if isinstance(item, dict):
+                            write_line(sys.stdout, _format_job_list_line(item))
+                next_cursor = doc.get("next_cursor")
+                if isinstance(next_cursor, str) and next_cursor:
+                    write_line(sys.stderr, f"Next cursor: {next_cursor}")
+            return 0
+
+        if args.action == "logs":
+            deadline = time.monotonic() + float(args.request_timeout)
+            try:
+                entries, status, cursor, webhook_pending = _drain_job_logs(
+                    root=root,
+                    encoded_job_id=encoded,
+                    headers=headers,
+                    after=None,
+                    deadline=deadline,
+                    retry_429=bool(args.follow),
+                    poll_ms=args.poll_ms,
+                )
+            except KeyboardInterrupt:
+                if args.follow:
+                    return 0
+                raise
+            if args.lines > 0:
+                entries = entries[-args.lines:]
+            if not args.follow:
+                if args.json:
+                    _emit_json({
+                        "ok": True,
+                        "job_id": job_id,
+                        "status": status or "unknown",
+                        "webhook_pending": webhook_pending,
+                        "count": len(entries),
+                        "logs": entries,
+                    })
+                elif not entries:
+                    write_line(sys.stdout, f"No logs for job {job_id}.")
+                else:
+                    for entry in entries:
+                        write_line(sys.stdout, _format_job_log_line(entry))
+                return 0
+
+            try:
+                for entry in entries:
+                    if args.json:
+                        write_line(sys.stdout, _json_line(entry))
+                    else:
+                        write_line(sys.stdout, _format_job_log_line(entry))
+                sys.stdout.flush()
+                while status in _OPEN_JOBS or webhook_pending:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return fail("Timed out waiting for async job logs.", exit_code=1)
+                    time.sleep(min(max(args.poll_ms, 1) / 1000.0, remaining))
+                    if time.monotonic() >= deadline:
+                        return fail("Timed out waiting for async job logs.", exit_code=1)
+                    new_entries, new_status, new_cursor, new_webhook_pending = _drain_job_logs(
+                        root=root,
+                        encoded_job_id=encoded,
+                        headers=headers,
+                        after=cursor,
+                        deadline=deadline,
+                        retry_429=True,
+                        poll_ms=args.poll_ms,
+                    )
+                    if new_status:
+                        status = new_status
+                    webhook_pending = new_webhook_pending
+                    if new_cursor is not None:
+                        cursor = new_cursor
+                    for entry in new_entries:
+                        if args.json:
+                            write_line(sys.stdout, _json_line(entry))
+                        else:
+                            write_line(sys.stdout, _format_job_log_line(entry))
+                    if new_entries:
+                        sys.stdout.flush()
+            except KeyboardInterrupt:
+                return 0
+            return 0
+
         if args.action == "status":
             if args.wait:
                 job = _poll_job_until_done(
                     root=root,
-                    job_id=args.job_id.strip(),
+                    job_id=job_id,
                     headers=headers,
                     poll_ms=args.poll_ms,
                     timeout=args.request_timeout,
@@ -1566,7 +1814,7 @@ def cmd_job(argv: list[str]) -> int:
             if args.json:
                 _emit_json({"ok": True, **job})
             else:
-                write_line(sys.stdout, f"{job.get('id', args.job_id)}\t{job.get('status', 'unknown')}")
+                write_line(sys.stdout, f"{job.get('id', job_id)}\t{job.get('status', 'unknown')}")
             return 0
 
         if args.action == "cancel":
@@ -1584,14 +1832,14 @@ def cmd_job(argv: list[str]) -> int:
             if args.json:
                 _emit_json({"ok": True, **job})
             else:
-                write_line(sys.stdout, f"Cancelled job {job.get('id', args.job_id)} (status: {job.get('status')})")
+                write_line(sys.stdout, f"Cancelled job {job.get('id', job_id)} (status: {job.get('status')})")
             return 0
 
         if args.action == "download":
             if args.wait:
                 job = _poll_job_until_done(
                     root=root,
-                    job_id=args.job_id.strip(),
+                    job_id=job_id,
                     headers=headers,
                     poll_ms=args.poll_ms,
                     timeout=args.request_timeout,
@@ -1613,7 +1861,7 @@ def cmd_job(argv: list[str]) -> int:
                 elif args.output:
                     target = Path(args.output)
                 else:
-                    target = Path.cwd() / filename_from_headers(resp.headers, args.job_id.strip())
+                    target = Path.cwd() / filename_from_headers(resp.headers, job_id)
                 total = write_response(resp, target)
                 media = _media_type(resp.headers)
             finally:
@@ -1624,7 +1872,7 @@ def cmd_job(argv: list[str]) -> int:
             elif args.json:
                 _emit_json({
                     "ok": True,
-                    "job_id": args.job_id.strip(),
+                    "job_id": job_id,
                     "path": display_path(target),
                     "absolute": str(target.resolve()),
                     "bytes": total,
@@ -2587,7 +2835,7 @@ _SUBCOMMAND_TREE: dict[str, tuple[str, ...]] = {
     "gpu": ("status", "off", "auto"),
     "preset": ("list", "show", "save", "delete"),
     "baseline": ("save", "list", "delete", "compare"),
-    "job": ("status", "cancel", "download"),
+    "job": ("list", "status", "logs", "cancel", "download"),
     "schedule": ("create", "list", "get", "update", "delete"),
     "profile": ("create", "import", "delete"),
     "admin": ("projects", "keys", "audit", "status"),

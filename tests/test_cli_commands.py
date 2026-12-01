@@ -109,6 +109,62 @@ class _ApiMockHandler(BaseHTTPRequestHandler):
         if path == "/v1/baselines":
             self._send_json(200, list(state["baselines"].values()))
             return
+        if path == "/v1/jobs":
+            qs = parse_qs(parsed.query)
+            jobs = list(state.get("jobs", []))
+            status_filter = qs.get("status", [None])[0]
+            if status_filter:
+                jobs = [item for item in jobs if item.get("status") == status_filter]
+            limit = int(qs.get("limit", ["50"])[0])
+            page = jobs[:limit]
+            self._send_json(200, {
+                "count": len(page),
+                "jobs": page,
+                "next_cursor": state.get("jobs_next_cursor"),
+            })
+            return
+        if path.startswith("/v1/jobs/") and path.endswith("/logs"):
+            job_id = path.split("/")[3]
+            qs = parse_qs(parsed.query)
+            after_raw = qs.get("after", [None])[0]
+            after = int(after_raw) if after_raw is not None else None
+            limit = int(qs.get("limit", ["200"])[0])
+            log_sequence = state.get("job_log_sequence", {}).get(job_id)
+            if log_sequence is not None:
+                polls = state["job_log_polls"].get(job_id, 0)
+                state["job_log_polls"][job_id] = polls + 1
+                step = log_sequence[min(polls, len(log_sequence) - 1)]
+                if step.get("http_status") == 429:
+                    self._send_json(
+                        429,
+                        {"error": {"code": "rate_limit_exceeded", "message": "Too many requests."}},
+                        headers={"Retry-After": str(step.get("retry_after", "0.01"))},
+                    )
+                    return
+                status = step["status"]
+                webhook_pending = bool(step.get("webhook_pending", False))
+                all_logs = list(step["logs"])
+            else:
+                if job_id in state.get("missing_log_jobs", set()):
+                    self._send_json(404, {"error": {"code": "job_not_found", "message": "The async job was not found."}})
+                    return
+                status = state.get("job_status_override") or "succeeded"
+                webhook_pending = False
+                all_logs = list(state.get("job_logs", {}).get(job_id, []))
+            filtered = [entry for entry in all_logs if after is None or int(entry["seq"]) > after]
+            has_more = len(filtered) > limit
+            page = filtered[:limit]
+            next_after = int(page[-1]["seq"]) if page else after
+            self._send_json(200, {
+                "job_id": job_id,
+                "status": status,
+                "webhook_pending": webhook_pending,
+                "count": len(page),
+                "logs": page,
+                "next_after": next_after,
+                "has_more": has_more,
+            })
+            return
         if path.startswith("/v1/jobs/") and path.endswith("/result"):
             job_id = path.split("/")[3]
             safe_id = job_id if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", job_id) else "artifact"
@@ -375,6 +431,12 @@ class CliCommandsTests(unittest.TestCase):
             "baselines": {},
             "schedules": {},
             "projects": [],
+            "jobs": [],
+            "jobs_next_cursor": None,
+            "job_logs": {},
+            "job_log_sequence": {},
+            "job_log_polls": {},
+            "missing_log_jobs": set(),
             "job_polls": {},
             "diff_passed": True,
             "cert_public_key": "",
@@ -673,6 +735,282 @@ class CliCommandsTests(unittest.TestCase):
             code, stdout, stderr = self._run(["job", "cancel", "job-42", "--server", self.server, "--json"])
             self.assertEqual(code, 0, stderr)
             self.assertEqual(json.loads(stdout)["status"], "cancelled")
+
+    def test_job_list_plain_json_filters_and_validation(self) -> None:
+        code, stdout, stderr = self._run(["job", "list", "--server", self.server])
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(stdout.strip(), "No jobs found.")
+
+        self.httpd.state["jobs"] = [  # type: ignore[attr-defined]
+            {
+                "id": "job-2",
+                "status": "succeeded",
+                "created_at": "2026-12-01T18:01:00+00:00",
+                "attempts": 1,
+                "result": {"filename": "page.png", "media_type": "image/png", "bytes": 1234},
+                "error": None,
+            },
+            {
+                "id": "job-1",
+                "status": "failed",
+                "created_at": "2026-12-01T18:00:00+00:00",
+                "attempts": 3,
+                "result": None,
+                "error": {"code": "target_timeout", "message": "Timed out.", "retryable": False},
+            },
+        ]
+        self.httpd.state["jobs_next_cursor"] = "cursor-next"  # type: ignore[attr-defined]
+
+        code, stdout, stderr = self._run(["job", "list", "--server", self.server])
+        self.assertEqual(code, 0, stderr)
+        lines = stdout.strip().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0], "job-2\tsucceeded\t2026-12-01T18:01:00+00:00\tpage.png")
+        self.assertEqual(lines[1], "job-1\tfailed\t2026-12-01T18:00:00+00:00\ttarget_timeout")
+        self.assertIn("Next cursor: cursor-next", stderr)
+
+        code, stdout, stderr = self._run([
+            "job", "list",
+            "--status", "failed",
+            "--limit", "10",
+            "--after", "cursor-0",
+            "--server", self.server,
+            "--json",
+        ])
+        self.assertEqual(code, 0, stderr)
+        doc = json.loads(stdout)
+        self.assertTrue(doc["ok"])
+        self.assertEqual(doc["count"], 1)
+        self.assertEqual(doc["jobs"][0]["id"], "job-1")
+        self.assertEqual(doc["next_cursor"], "cursor-next")
+        last_req = self.httpd.requests[-1]  # type: ignore[attr-defined]
+        qs = parse_qs(urlsplit(last_req["path"]).query)
+        self.assertEqual(qs["status"], ["failed"])
+        self.assertEqual(qs["limit"], ["10"])
+        self.assertEqual(qs["after"], ["cursor-0"])
+
+        for bad_limit in ("0", "101"):
+            code, _stdout, _stderr = self._run(["job", "list", "--limit", bad_limit, "--server", self.server])
+            self.assertEqual(code, 2)
+
+        for shell in ("bash", "zsh", "fish", "powershell"):
+            script = cli_commands.generate_completion(shell)
+            self.assertIn("list", script)
+            self.assertIn("logs", script)
+
+    def test_job_logs_plain_json_lines_follow_and_validation(self) -> None:
+        code, stdout, stderr = self._run(["job", "logs", "job-empty", "--server", self.server])
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(stdout.strip(), "No logs for job job-empty.")
+
+        self.httpd.state["job_logs"]["job-42"] = [  # type: ignore[attr-defined]
+            {
+                "seq": 1,
+                "created_at": "2026-12-01T18:00:00+00:00",
+                "level": "info",
+                "event": "job.queued",
+                "attempt": 0,
+                "message": "Job queued.",
+            },
+            {
+                "seq": 2,
+                "created_at": "2026-12-01T18:00:01+00:00",
+                "level": "info",
+                "event": "job.started",
+                "attempt": 1,
+                "message": "Worker claimed job (attempt 1).",
+            },
+            {
+                "seq": 3,
+                "created_at": "2026-12-01T18:00:02+00:00",
+                "level": "info",
+                "event": "job.succeeded",
+                "attempt": 1,
+                "message": "Job succeeded (queue 10 ms, render 50 ms, 128 bytes).",
+            },
+        ]
+
+        code, stdout, stderr = self._run(["job", "logs", "job-42", "--server", self.server])
+        self.assertEqual(code, 0, stderr)
+        lines = stdout.strip().splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertIn("[INFO] job.queued: Job queued.", lines[0])
+        self.assertIn("[INFO] job.succeeded: Job succeeded", lines[2])
+
+        code, stdout, stderr = self._run(["job", "logs", "job-42", "--lines", "1", "--server", self.server])
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(len(stdout.strip().splitlines()), 1)
+        self.assertIn("job.succeeded", stdout)
+
+        code, stdout, stderr = self._run(["job", "logs", "job-42", "--server", self.server, "--json"])
+        self.assertEqual(code, 0, stderr)
+        doc = json.loads(stdout)
+        self.assertTrue(doc["ok"])
+        self.assertEqual(doc["job_id"], "job-42")
+        self.assertEqual(doc["count"], 3)
+        self.assertEqual([e["event"] for e in doc["logs"]], ["job.queued", "job.started", "job.succeeded"])
+
+        # Follow mode: streams incrementally until terminal status
+        self.httpd.state["job_log_sequence"]["job-follow"] = [  # type: ignore[attr-defined]
+            {
+                "status": "running",
+                "logs": [
+                    {
+                        "seq": 1,
+                        "created_at": "2026-12-01T18:00:00+00:00",
+                        "level": "info",
+                        "event": "job.queued",
+                        "attempt": 0,
+                        "message": "Job queued.",
+                    },
+                ],
+            },
+            {
+                "status": "succeeded",
+                "logs": [
+                    {
+                        "seq": 1,
+                        "created_at": "2026-12-01T18:00:00+00:00",
+                        "level": "info",
+                        "event": "job.queued",
+                        "attempt": 0,
+                        "message": "Job queued.",
+                    },
+                    {
+                        "seq": 2,
+                        "created_at": "2026-12-01T18:00:01+00:00",
+                        "level": "info",
+                        "event": "job.succeeded",
+                        "attempt": 1,
+                        "message": "Job succeeded.",
+                    },
+                ],
+            },
+        ]
+        code, stdout, stderr = self._run([
+            "job", "logs", "job-follow",
+            "--follow", "--poll-ms", "1",
+            "--server", self.server,
+        ])
+        self.assertEqual(code, 0, stderr)
+        follow_lines = stdout.strip().splitlines()
+        self.assertEqual(len(follow_lines), 2)
+        self.assertIn("job.queued", follow_lines[0])
+        self.assertIn("job.succeeded", follow_lines[1])
+
+        # Follow mode with --json outputs NDJSON
+        self.httpd.state["job_log_polls"]["job-follow"] = 0  # type: ignore[attr-defined]
+        code, stdout, stderr = self._run([
+            "job", "logs", "job-follow",
+            "--follow", "--poll-ms", "1",
+            "--server", self.server,
+            "--json",
+        ])
+        self.assertEqual(code, 0, stderr)
+        ndjson = [json.loads(line) for line in stdout.strip().splitlines()]
+        self.assertEqual([e["seq"] for e in ndjson], [1, 2])
+
+        # Follow mode waits for pending webhook delivery and honors HTTP 429 Retry-After
+        self.httpd.state["job_log_sequence"]["job-webhook"] = [  # type: ignore[attr-defined]
+            {
+                "status": "succeeded",
+                "webhook_pending": True,
+                "logs": [
+                    {
+                        "seq": 1,
+                        "created_at": "2026-12-01T18:00:00+00:00",
+                        "level": "info",
+                        "event": "job.succeeded",
+                        "attempt": 1,
+                        "message": "Job succeeded.",
+                    },
+                ],
+            },
+            {"http_status": 429, "retry_after": "0.01"},
+            {
+                "status": "succeeded",
+                "webhook_pending": False,
+                "logs": [
+                    {
+                        "seq": 1,
+                        "created_at": "2026-12-01T18:00:00+00:00",
+                        "level": "info",
+                        "event": "job.succeeded",
+                        "attempt": 1,
+                        "message": "Job succeeded.",
+                    },
+                    {
+                        "seq": 2,
+                        "created_at": "2026-12-01T18:00:01+00:00",
+                        "level": "info",
+                        "event": "webhook.delivered",
+                        "attempt": 1,
+                        "message": "Webhook delivered.",
+                    },
+                ],
+            },
+        ]
+        code, stdout, stderr = self._run([
+            "job", "logs", "job-webhook",
+            "--follow", "--poll-ms", "1",
+            "--server", self.server,
+        ])
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("job.succeeded", stdout)
+        self.assertIn("webhook.delivered", stdout)
+
+        # Follow mode handles HTTP 429 on the initial fetch too
+        self.httpd.state["job_log_sequence"]["job-429-init"] = [  # type: ignore[attr-defined]
+            {"http_status": 429, "retry_after": "0.01"},
+            {
+                "status": "succeeded",
+                "webhook_pending": False,
+                "logs": [
+                    {
+                        "seq": 1,
+                        "created_at": "2026-12-01T18:00:00+00:00",
+                        "level": "info",
+                        "event": "job.succeeded",
+                        "attempt": 1,
+                        "message": "Job succeeded.",
+                    },
+                ],
+            },
+        ]
+        code, stdout, stderr = self._run([
+            "job", "logs", "job-429-init",
+            "--follow", "--poll-ms", "1",
+            "--server", self.server,
+        ])
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("job.succeeded", stdout)
+
+        # Follow timeout when job stays running (subsecond timeout is respected, no 1s floor)
+        self.httpd.state["job_log_sequence"]["job-stuck"] = [  # type: ignore[attr-defined]
+            {"status": "running", "logs": []},
+        ]
+        seen_timeouts: list[float] = []
+        orig_fetch = cli_commands._fetch_job_logs_page
+
+        def _spy_fetch(*, root, encoded_job_id, headers, after, timeout):
+            seen_timeouts.append(timeout)
+            return orig_fetch(root=root, encoded_job_id=encoded_job_id, headers=headers, after=after, timeout=timeout)
+
+        with mock.patch("vipercapture.cli_commands._fetch_job_logs_page", side_effect=_spy_fetch):
+            code, _stdout, stderr = self._run([
+                "job", "logs", "job-stuck",
+                "--follow", "--poll-ms", "10", "--request-timeout", "0.05",
+                "--server", self.server,
+            ])
+        self.assertEqual(code, 1)
+        self.assertIn("Timed out", stderr)
+        self.assertTrue(seen_timeouts)
+        self.assertTrue(all(t <= 0.05 for t in seen_timeouts))
+
+        # Validation failures
+        self.assertEqual(self._run(["job", "logs", "job-42", "--lines", "-1", "--server", self.server])[0], 2)
+        self.assertEqual(self._run(["job", "logs", "job-42", "--poll-ms", "0", "--server", self.server])[0], 2)
+        self.assertEqual(self._run(["job", "logs", "   ", "--server", self.server])[0], 2)
 
     def test_schedule_crud(self) -> None:
         code, stdout, stderr = self._run([
@@ -1034,6 +1372,12 @@ class CliCouncilHardeningTests(unittest.TestCase):
             "baselines": {},
             "schedules": {},
             "projects": [],
+            "jobs": [],
+            "jobs_next_cursor": None,
+            "job_logs": {},
+            "job_log_sequence": {},
+            "job_log_polls": {},
+            "missing_log_jobs": set(),
             "job_polls": {},
             "diff_passed": True,
             "cert_public_key": "",
@@ -2518,6 +2862,400 @@ class CliCouncilHardeningTests(unittest.TestCase):
                     except ValueError:
                         fb_ok = False
                     self.assertEqual(fb_ok, pyd_ok)
+
+
+class TestJobListAndLogsAPI(unittest.TestCase):
+    """Verify GET /v1/jobs, GET /v1/jobs/{id}/logs, SQLiteJobStore, and isolation."""
+
+    def _new_store(self, tmp: Path):
+        import sqlite3
+        from datetime import timedelta
+        from vipercapture.async_jobs import JobStoreConfig
+        from vipercapture.async_job_providers import SQLiteJobStore
+
+        store = SQLiteJobStore(JobStoreConfig(tmp, timedelta(hours=24)))
+        conn = sqlite3.connect(tmp / "async-jobs.sqlite3", check_same_thread=False, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        store._initialize(conn)
+        store._connection = conn
+        return store
+
+    def test_sqlite_job_store_list_pagination_expiry_and_logs(self) -> None:
+        try:
+            import asyncio
+            from datetime import datetime, timedelta, timezone
+            from vipercapture.async_jobs import (
+                AsyncJobService,
+                JobDeferred,
+                JobSettings,
+                PayloadCipher,
+                RenderedArtifact,
+                job_cursor,
+            )
+            from vipercapture.render_contract import RenderRequest
+            from vipercapture.render_errors import RenderError
+        except ImportError:
+            self.skipTest("FastAPI/async_jobs dependencies not installed")
+
+        UTC = timezone.utc
+
+        class _MemoryArtifactStore:
+            def __init__(self) -> None:
+                self.items: dict[str, tuple[bytes, str, str]] = {}
+
+            async def start(self) -> None:
+                return None
+
+            async def close(self) -> None:
+                return None
+
+            async def put(self, job_id: str, body: bytes, *, media_type: str, filename: str):
+                from vipercapture.async_jobs import StoredArtifact
+
+                key = f"{job_id}.png"
+                self.items[key] = (body, media_type, filename)
+                return StoredArtifact(key=key, expires_at=datetime.now(UTC) + timedelta(hours=1))
+
+            async def get(self, key: str):
+                from vipercapture.async_jobs import Artifact
+
+                val = self.items.get(key)
+                if val is None:
+                    return None
+                return Artifact(key=key, body=val[0], media_type=val[1], filename=val[2])
+
+            async def delete(self, key: str) -> None:
+                self.items.pop(key, None)
+
+            async def maintain(self, now: datetime) -> None:
+                return None
+
+        async def scenario() -> None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                store = self._new_store(tmp)
+                artifacts = _MemoryArtifactStore()
+                cipher = PayloadCipher(b"\x11" * 32)
+                attempts_seen: dict[str, int] = {}
+
+                async def fake_render(req: RenderRequest) -> RenderedArtifact:
+                    from vipercapture.async_jobs import current_job
+
+                    job = current_job()
+                    assert job is not None
+                    seen = attempts_seen.get(job.id, 0) + 1
+                    attempts_seen[job.id] = seen
+                    if str(req.url) == "https://defer-then-retry.example/" and seen == 1:
+                        raise JobDeferred(0.05)
+                    if str(req.url) == "https://defer-then-retry.example/" and seen == 2:
+                        raise RenderError("target_timeout", "Timed out on https://secret-retry.example/?token=LEAK_RETRY", 504, True)
+                    if str(req.url) == "https://fail-perm.example/":
+                        raise RenderError("navigation_failed", "Failed at https://secret-fail.example/?token=LEAK_FAIL", 502, False)
+                    return RenderedArtifact(
+                        body=b"\x89PNG\r\n\x1a\nok",
+                        media_type="image/png",
+                        filename="shot.png",
+                        render_ms=12,
+                    )
+
+                settings = JobSettings(
+                    data_dir=tmp,
+                    worker_count=0,
+                    queue_ttl=timedelta(minutes=5),
+                    result_ttl=timedelta(hours=1),
+                    metadata_ttl=timedelta(hours=24),
+                    max_attempts=3,
+                    poll_seconds=0.05,
+                )
+                service = AsyncJobService(
+                    settings,
+                    store,
+                    artifacts,
+                    fake_render,
+                    cipher=cipher,
+                )
+                try:
+                    req_secret_url = "https://defer-then-retry.example/?token=TOP_SECRET_URL_TOKEN"
+                    req1 = RenderRequest.model_validate({
+                        "url": "https://defer-then-retry.example/",
+                        "headers": {"Authorization": "Bearer TOP_SECRET_HEADER"},
+                        "output": "png",
+                    })
+                    req2 = RenderRequest.model_validate({"url": "https://fail-perm.example/", "output": "png"})
+                    req3 = RenderRequest.model_validate({"url": req_secret_url, "output": "png"})
+
+                    j1 = await service.submit(req1, request_id="_project-aaaaaaaaaaaaaaaaaaaaaaaa:req-1")
+                    j2 = await service.submit(req2, request_id="_project-bbbbbbbbbbbbbbbbbbbbbbbb:req-2")
+                    j3 = await service.submit(req3, request_id="_project-aaaaaaaaaaaaaaaaaaaaaaaa:req-3")
+
+                    # Listing queued jobs must not load encrypted request payloads
+                    queued_list = await service.list(limit=10, status="queued")
+                    self.assertEqual(len(queued_list), 3)
+                    self.assertTrue(all(item.payload is None for item in queued_list))
+
+                    # Process j1: 105 claim+defer cycles to prove coalescing, then retryable fail, then succeed
+                    c1 = await store.claim(datetime.now(UTC), 3, "claim-1")
+                    assert c1 is not None and c1.id == j1.id
+                    await service._process(c1)  # deferred
+                    for idx in range(104):
+                        c_def = await store.claim(datetime.now(UTC) + timedelta(seconds=1), 3, f"claim-def-{idx}")
+                        assert c_def is not None and c_def.id == j1.id
+                        await store.defer(c_def.id, c_def.attempt_count, datetime.now(UTC))
+                    c1c = await store.claim(datetime.now(UTC) + timedelta(seconds=2), 3, "claim-1c")
+                    assert c1c is not None and c1c.id == j1.id
+                    await service._process(c1c)  # retryable failure -> requeued
+                    c1d = await store.claim(datetime.now(UTC) + timedelta(seconds=10), 3, "claim-1d")
+                    assert c1d is not None and c1d.id == j1.id
+                    await service._process(c1d)  # succeeds
+
+                    # Process j2: verify atomic rollback if log write fails during fail(), then fail cleanly
+                    c2 = await store.claim(datetime.now(UTC) + timedelta(seconds=10), 3, "claim-2")
+                    assert c2 is not None and c2.id == j2.id
+                    with mock.patch.object(store, "_append_log_row", side_effect=RuntimeError("log boom")):
+                        with self.assertRaises(RuntimeError):
+                            await store.fail(
+                                c2.id,
+                                expected_attempt=c2.attempt_count,
+                                code="navigation_failed",
+                                message="boom",
+                                retryable=False,
+                            )
+                    still_running = await store.get(c2.id, datetime.now(UTC) + timedelta(seconds=10))
+                    assert still_running is not None
+                    self.assertEqual(still_running.status, "running")
+                    await service._process(c2)
+
+                    # Cancel j3 while queued
+                    cancelled = await service.cancel(j3.id)
+                    assert cancelled is not None and cancelled.status == "cancelled"
+
+                    # List all jobs newest-first with pagination
+                    page1 = await service.list(limit=2)
+                    self.assertEqual([j.id for j in page1], [j3.id, j2.id])
+                    page2 = await service.list(limit=2, after=job_cursor(page1[-1]))
+                    self.assertEqual([j.id for j in page2], [j1.id])
+
+                    # Status filter
+                    failed_jobs = await service.list(limit=10, status="failed")
+                    self.assertEqual([j.id for j in failed_jobs], [j2.id])
+
+                    # Project isolation
+                    proj_a = await service.list(limit=10, project_id="aaaaaaaaaaaaaaaaaaaaaaaa")
+                    self.assertEqual([j.id for j in proj_a], [j3.id, j1.id])
+                    proj_b = await service.list(limit=10, project_id="bbbbbbbbbbbbbbbbbbbbbbbb")
+                    self.assertEqual([j.id for j in proj_b], [j2.id])
+
+                    # Per-job logs for j1: check lifecycle & coalesced defer & no secrets leaked
+                    logs_j1 = await service.logs(j1.id)
+                    self.assertLess(len(logs_j1), 20)
+                    events_j1 = [e.event for e in logs_j1]
+                    self.assertIn("job.queued", events_j1)
+                    self.assertIn("job.started", events_j1)
+                    self.assertIn("job.deferred", events_j1)
+                    self.assertEqual(events_j1.count("job.deferred"), 1)
+                    self.assertIn("job.attempt_failed", events_j1)
+                    self.assertIn("job.requeued", events_j1)
+                    self.assertIn("job.succeeded", events_j1)
+                    all_messages = "\n".join(e.message for e in logs_j1)
+                    self.assertNotIn("TOP_SECRET_HEADER", all_messages)
+                    self.assertNotIn("defer-then-retry.example", all_messages)
+                    self.assertNotIn("LEAK_RETRY", all_messages)
+
+                    # Sequence cursor pagination on logs
+                    first_two = await service.logs(j1.id, limit=2)
+                    rest = await service.logs(j1.id, after=first_two[-1].seq, limit=50)
+                    self.assertEqual([e.seq for e in first_two + rest], [e.seq for e in logs_j1])
+
+                    # Logs for j2 and j3 (no RenderError.message URL leakage)
+                    logs_j2 = await service.logs(j2.id)
+                    self.assertIn("job.failed", [e.event for e in logs_j2])
+                    self.assertNotIn("LEAK_FAIL", "\n".join(e.message for e in logs_j2))
+                    self.assertNotIn("secret-fail.example", "\n".join(e.message for e in logs_j2))
+                    logs_j3 = await service.logs(j3.id)
+                    self.assertEqual([e.event for e in logs_j3], ["job.queued", "job.cancelled"])
+                    self.assertNotIn("TOP_SECRET_URL_TOKEN", "\n".join(e.message for e in logs_j3))
+
+                    # Exceeding MAX_JOB_LOG_ENTRIES evicts oldest entries instead of dropping newest
+                    for idx in range(205):
+                        await store.append_log(j3.id, level="info", event="test.pad", message=f"pad {idx}")
+                    await store.append_log(j3.id, level="info", event="test.final", message="final entry")
+                    capped = await store.list_logs(j3.id, limit=500)
+                    self.assertEqual(len(capped), 200)
+                    self.assertEqual(capped[-1].event, "test.final")
+
+                    # Cascade delete on metadata expiry
+                    await store.maintain(datetime.now(UTC) + timedelta(hours=48))
+                    self.assertIsNone(await store.get(j3.id, datetime.now(UTC) + timedelta(hours=48)))
+                    self.assertEqual(await store.list_logs(j3.id), [])
+                finally:
+                    await store.close()
+
+        asyncio.run(scenario())
+
+    def test_fastapi_job_list_and_logs_routes_and_control_plane_isolation(self) -> None:
+        try:
+            from datetime import datetime, timedelta, timezone
+            from fastapi.testclient import TestClient
+            from vipercapture import main as main_mod
+            from vipercapture.async_jobs import (
+                AsyncJobService,
+                JobSettings,
+                PayloadCipher,
+                RenderedArtifact,
+            )
+            from vipercapture.control_plane import ControlPlane
+            from vipercapture.render_contract import RenderRequest
+        except ImportError:
+            self.skipTest("FastAPI/TestClient dependencies not installed")
+
+        UTC = timezone.utc
+
+        class _NullArtifacts:
+            async def start(self) -> None:
+                return None
+
+            async def close(self) -> None:
+                return None
+
+            async def put(self, job_id: str, body: bytes, *, media_type: str, filename: str):
+                from vipercapture.async_jobs import StoredArtifact
+
+                return StoredArtifact(key=f"{job_id}.png", expires_at=datetime.now(UTC) + timedelta(hours=1))
+
+            async def get(self, key: str):
+                return None
+
+            async def delete(self, key: str) -> None:
+                return None
+
+            async def maintain(self, now: datetime) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            store = self._new_store(tmp)
+            control = ControlPlane(tmp / "control.sqlite3", encryption_secret="s" * 32)
+            control.initialize()
+            proj_a = control.create_project("proj-a", rpm=100, concurrency=4)
+            proj_b = control.create_project("proj-b", rpm=100, concurrency=4)
+            key_a = control.create_key(str(proj_a["id"]), "k-a", ["jobs"])
+            key_b = control.create_key(str(proj_b["id"]), "k-b", ["jobs"])
+
+            async def dummy_render(req: RenderRequest) -> RenderedArtifact:
+                return RenderedArtifact(b"x", "image/png", "x.png", 1)
+
+            service = AsyncJobService(
+                JobSettings(data_dir=tmp, worker_count=0),
+                store,
+                _NullArtifacts(),
+                dummy_render,
+                cipher=PayloadCipher(b"\x22" * 32),
+            )
+            orig_jobs = getattr(main_mod.app.state, "async_jobs", None)
+            orig_control = getattr(main_mod.app.state, "control", None)
+            main_mod.app.state.async_jobs = service
+            main_mod.app.state.control = control
+            try:
+                with (
+                    mock.patch.object(main_mod, "CONTROL_ENABLED", True),
+                    mock.patch.object(main_mod, "CONTROL_ADMIN_TOKEN", "admin-test-secret-token-32-bytes-long!"),
+                ):
+                    client = TestClient(main_mod.app, raise_server_exceptions=False)
+                    # Submit one job as project A and one as project B
+                    r_a = client.post(
+                        "/v1/jobs",
+                        json={"url": "https://a.example", "output": "png"},
+                        headers={"Authorization": f"Bearer {key_a['api_key']}"},
+                    )
+                    self.assertEqual(r_a.status_code, 202, r_a.text)
+                    job_a = r_a.json()["id"]
+
+                    r_b = client.post(
+                        "/v1/jobs",
+                        json={"url": "https://b.example", "output": "png"},
+                        headers={"Authorization": f"Bearer {key_b['api_key']}"},
+                    )
+                    self.assertEqual(r_b.status_code, 202, r_b.text)
+                    job_b = r_b.json()["id"]
+
+                    # Project A sees only job_a
+                    list_a = client.get("/v1/jobs", headers={"Authorization": f"Bearer {key_a['api_key']}"})
+                    self.assertEqual(list_a.status_code, 200, list_a.text)
+                    self.assertEqual([j["id"] for j in list_a.json()["jobs"]], [job_a])
+
+                    # Admin sees both newest-first
+                    list_admin = client.get("/v1/jobs", headers={"Authorization": "Bearer admin-test-secret-token-32-bytes-long!"})
+                    self.assertEqual(list_admin.status_code, 200, list_admin.text)
+                    self.assertEqual([j["id"] for j in list_admin.json()["jobs"]], [job_b, job_a])
+
+                    # Invalid cursor and UTC datetime overflow cursor both return 422
+                    bad_cursor = client.get(
+                        "/v1/jobs?after=not-a-valid-cursor",
+                        headers={"Authorization": f"Bearer {key_a['api_key']}"},
+                    )
+                    self.assertEqual(bad_cursor.status_code, 422)
+                    self.assertEqual(bad_cursor.json()["error"]["code"], "invalid_job_cursor")
+
+                    overflow_cursor = base64.urlsafe_b64encode(
+                        f"0001-01-01T00:00:00+02:00\0{job_a}".encode("utf-8")
+                    ).decode("ascii").rstrip("=")
+                    overflow_res = client.get(
+                        f"/v1/jobs?after={overflow_cursor}",
+                        headers={"Authorization": f"Bearer {key_a['api_key']}"},
+                    )
+                    self.assertEqual(overflow_res.status_code, 422)
+                    self.assertEqual(overflow_res.json()["error"]["code"], "invalid_job_cursor")
+
+                    # Log cursor above signed int64 max returns 422 instead of 500
+                    bad_log_after = client.get(
+                        f"/v1/jobs/{job_a}/logs?after=9223372036854775808",
+                        headers={"Authorization": f"Bearer {key_a['api_key']}"},
+                    )
+                    self.assertEqual(bad_log_after.status_code, 422)
+
+                    # Project A can read its own job logs
+                    logs_a = client.get(
+                        f"/v1/jobs/{job_a}/logs",
+                        headers={"Authorization": f"Bearer {key_a['api_key']}"},
+                    )
+                    self.assertEqual(logs_a.status_code, 200, logs_a.text)
+                    logs_doc = logs_a.json()
+                    self.assertEqual(logs_doc["job_id"], job_a)
+                    self.assertEqual(logs_doc["status"], "queued")
+                    self.assertEqual([e["event"] for e in logs_doc["logs"]], ["job.queued"])
+
+                    # Project A cannot read Project B's job logs (404)
+                    cross_logs = client.get(
+                        f"/v1/jobs/{job_b}/logs",
+                        headers={"Authorization": f"Bearer {key_a['api_key']}"},
+                    )
+                    self.assertEqual(cross_logs.status_code, 404)
+
+                    # Unsupported custom store returns 503 cleanly
+                    class _MinimalStore:
+                        async def get(self, job_id: str, now: datetime):
+                            return await store.get(job_id, now)
+
+                        async def maintain(self, now: datetime):
+                            return []
+
+                    service.job_store = _MinimalStore()  # type: ignore[assignment]
+                    r_no_list = client.get("/v1/jobs", headers={"Authorization": "Bearer admin-test-secret-token-32-bytes-long!"})
+                    self.assertEqual(r_no_list.status_code, 503)
+                    self.assertEqual(r_no_list.json()["error"]["code"], "job_listing_unsupported")
+
+                    r_no_logs = client.get(
+                        f"/v1/jobs/{job_a}/logs",
+                        headers={"Authorization": "Bearer admin-test-secret-token-32-bytes-long!"},
+                    )
+                    self.assertEqual(r_no_logs.status_code, 503)
+                    self.assertEqual(r_no_logs.json()["error"]["code"], "job_logs_unsupported")
+            finally:
+                main_mod.app.state.async_jobs = orig_jobs
+                main_mod.app.state.control = orig_control
+                import asyncio
+
+                asyncio.run(store.close())
 
 
 if __name__ == "__main__":

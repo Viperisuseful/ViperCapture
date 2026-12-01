@@ -9,7 +9,10 @@ import inspect
 import json
 import logging
 import os
+import re
 import stat
+from base64 import urlsafe_b64decode, urlsafe_b64encode
+from binascii import Error as BinasciiError
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from contextvars import ContextVar
@@ -18,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 from typing import Protocol, runtime_checkable
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from .render_contract import RenderRequest, canonical_render_document
 from .render_errors import RenderError
@@ -27,6 +30,17 @@ UTC = timezone.utc
 PAYLOAD_VERSION = b"vipercapture-open-async-v1\0"
 MAX_WEBHOOK_ATTEMPTS = 10
 MAX_WEBHOOK_CONCURRENCY = 4
+MAX_JOB_LOG_ENTRIES = 200
+JOB_STATUSES = frozenset(
+    {"queued", "running", "succeeded", "failed", "cancelled", "expired"}
+)
+_SAFE_LOG_ERROR_CODE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+
+def sanitize_log_error_code(code: str | None) -> str:
+    if isinstance(code, str) and _SAFE_LOG_ERROR_CODE.fullmatch(code):
+        return code
+    return "render_error"
 logger = logging.getLogger("vipercapture.async_jobs")
 _CURRENT_JOB: ContextVar[JobRecord | None] = ContextVar(
     "vipercapture_current_job", default=None
@@ -85,6 +99,44 @@ class JobRecord:
     error_code: str | None = None
     error_message: str | None = None
     error_retryable: bool | None = None
+
+
+@dataclass(frozen=True)
+class JobLogEntry:
+    seq: int
+    job_id: str
+    created_at: datetime
+    level: str
+    event: str
+    attempt: int
+    message: str
+
+
+def job_cursor(job: JobRecord) -> str:
+    value = f"{job.created_at.isoformat()}\0{job.id}".encode("utf-8")
+    return urlsafe_b64encode(value).decode("ascii").rstrip("=")
+
+
+def parse_job_cursor(value: str) -> tuple[datetime, str]:
+    try:
+        decoded = urlsafe_b64decode(
+            value + "=" * (-len(value) % 4)
+        ).decode("utf-8")
+        created_at_raw, separator, job_id = decoded.partition("\0")
+        if not separator or not job_id:
+            raise ValueError
+        created_at = datetime.fromisoformat(created_at_raw)
+        if created_at.tzinfo is None:
+            raise ValueError
+        UUID(job_id)
+        return created_at.astimezone(UTC), job_id
+    except (BinasciiError, ValueError, UnicodeDecodeError, OverflowError) as exc:
+        raise RenderError(
+            "invalid_job_cursor",
+            "The job cursor is invalid.",
+            422,
+            False,
+        ) from exc
 
 
 def current_job() -> JobRecord | None:
@@ -886,6 +938,85 @@ class AsyncJobService:
         await self._maintain()
         return await self.job_store.get(job_id, datetime.now(UTC))
 
+    async def list(
+        self,
+        *,
+        limit: int = 50,
+        after: str | None = None,
+        status: str | None = None,
+        project_id: str | None = None,
+    ) -> list[JobRecord]:
+        list_jobs = getattr(self.job_store, "list", None)
+        if list_jobs is None:
+            raise RenderError(
+                "job_listing_unsupported",
+                "The configured job provider does not support listing jobs.",
+                503,
+                False,
+            )
+        if after is not None:
+            parse_job_cursor(after)
+        if status is not None and status not in JOB_STATUSES:
+            raise RenderError(
+                "invalid_job_status",
+                "The job status filter is invalid.",
+                422,
+                False,
+            )
+        await self._maintain()
+        return await list_jobs(
+            datetime.now(UTC),
+            limit=limit,
+            after=after,
+            status=status,
+            project_id=project_id,
+        )
+
+    async def logs(
+        self,
+        job_id: str,
+        *,
+        after: int | None = None,
+        limit: int = 200,
+    ) -> list[JobLogEntry]:
+        list_logs = getattr(self.job_store, "list_logs", None)
+        if list_logs is None:
+            raise RenderError(
+                "job_logs_unsupported",
+                "The configured job provider does not support per-job logs.",
+                503,
+                False,
+            )
+        return await list_logs(job_id, after=after, limit=limit)
+
+    async def record_log(
+        self,
+        job_id: str,
+        *,
+        level: str,
+        event: str,
+        message: str,
+        attempt: int = 0,
+    ) -> None:
+        append_log = getattr(self.job_store, "append_log", None)
+        if append_log is None:
+            return
+        try:
+            await append_log(
+                job_id,
+                level=level,
+                event=event,
+                message=message,
+                attempt=attempt,
+                created_at=datetime.now(UTC),
+            )
+        except Exception as exc:
+            logger.warning(
+                "async job log write failed job_id=%s error_type=%s",
+                job_id,
+                type(exc).__name__,
+            )
+
     async def cancel(self, job_id: str) -> JobRecord | None:
         await self._maintain()
         try:
@@ -1011,6 +1142,13 @@ class AsyncJobService:
                 job.id,
                 type(exc).__name__,
             )
+            await self.record_log(
+                job.id,
+                level="error",
+                event="webhook.failed",
+                message=f"Webhook payload invalid ({type(exc).__name__}).",
+                attempt=job.attempt_count,
+            )
             await self.job_store.acknowledge_notification(
                 job.id, job.webhook_payload
             )
@@ -1053,10 +1191,29 @@ class AsyncJobService:
                 logger.error(
                     "async job webhook dead-lettered job_id=%s", job.id
                 )
+                await self.record_log(
+                    job.id,
+                    level="error",
+                    event="webhook.dead_lettered",
+                    message=(
+                        f"Webhook delivery failed permanently ({type(exc).__name__})."
+                    ),
+                    attempt=job.attempt_count,
+                )
                 await self.job_store.acknowledge_notification(
                     job.id, job.webhook_payload
                 )
                 return
+            await self.record_log(
+                job.id,
+                level="warning",
+                event="webhook.retry",
+                message=(
+                    f"Webhook delivery failed (attempt {job.webhook_attempt_count + 1}, "
+                    f"{type(exc).__name__}); retrying."
+                ),
+                attempt=job.attempt_count,
+            )
             delay = min(
                 3600,
                 0.1 * (2 ** min(job.webhook_attempt_count, 15)),
@@ -1067,6 +1224,13 @@ class AsyncJobService:
                 datetime.now(UTC) + timedelta(seconds=delay),
             )
             return
+        await self.record_log(
+            job.id,
+            level="info",
+            event="webhook.delivered",
+            message="Webhook delivered.",
+            attempt=job.attempt_count,
+        )
         await self.job_store.acknowledge_notification(
             job.id, job.webhook_payload
         )
@@ -1462,6 +1626,16 @@ class AsyncJobService:
                 and job.attempt_count < self.settings.max_attempts
                 and now < job.queue_expires_at
             ):
+                await self.record_log(
+                    job.id,
+                    level="warning",
+                    event="job.attempt_failed",
+                    message=(
+                        f"Attempt {job.attempt_count} failed "
+                        f"({sanitize_log_error_code(code)})."
+                    ),
+                    attempt=job.attempt_count,
+                )
                 await self._retry_state_transition(
                     "requeue",
                     lambda: self.job_store.requeue(
@@ -1542,4 +1716,15 @@ def public_job_document(job: JobRecord) -> dict[str, object]:
             else None
         ),
         "error": error,
+    }
+
+
+def public_job_log_entry(entry: JobLogEntry) -> dict[str, object]:
+    return {
+        "seq": entry.seq,
+        "created_at": entry.created_at.isoformat(),
+        "level": entry.level,
+        "event": entry.event,
+        "attempt": entry.attempt,
+        "message": entry.message,
     }

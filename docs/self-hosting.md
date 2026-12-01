@@ -42,7 +42,7 @@ The first launch creates a virtual environment, installs Playwright Chromium, Fi
 | `vipercapture diff` | Compare two images through `/v1/diff` and save a visual-diff ZIP. |
 | `vipercapture baseline save\|list\|delete\|compare` | Manage project visual baselines. |
 | `vipercapture bulk` | Submit a batch of async jobs to `/v1/jobs/bulk`. |
-| `vipercapture job status\|cancel\|download` | Inspect, cancel, or download async jobs under `/v1/jobs`. |
+| `vipercapture job list\|status\|logs\|cancel\|download` | List, inspect, read or follow logs for, cancel, or download async jobs under `/v1/jobs`. |
 | `vipercapture schedule create\|list\|get\|update\|delete` | Manage cron schedules. |
 | `vipercapture profile create\|import\|delete` | Manage encrypted browser profiles. |
 | `vipercapture sign` | Mint an HMAC-signed render URL through `/v1/signed-url`. |

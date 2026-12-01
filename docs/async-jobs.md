@@ -5,7 +5,9 @@ Use an async job when the caller cannot keep an HTTP connection open while a ren
 | Endpoint | Purpose |
 | --- | --- |
 | `POST /v1/jobs` | Submit a `RenderRequest` JSON payload |
+| `GET /v1/jobs` | List recent async jobs with `limit`, `after`, and optional `status` filters |
 | `GET /v1/jobs/{id}` | Read queue, running, or terminal status |
+| `GET /v1/jobs/{id}/logs` | Read lifecycle and render log entries for one job (`after` and `limit` pagination) |
 | `GET /v1/jobs/{id}/result` | Download the artifact for a succeeded job |
 | `DELETE /v1/jobs/{id}` | Cancel a job that is still `queued` |
 
@@ -102,6 +104,7 @@ Your adapter owns its client driver, schema, connection pool, and migrations. Vi
 - **`requeue`, `defer`, `requeue_running`, and `recover_stale`.** `requeue` uses `expected_attempt` as a compare-and-swap token, accepts an identical retry of a committed requeue, and rejects stale retries against newer attempts or terminal jobs. ViperCapture resolves `JobConflictError` from `fail` and `requeue` by reading the stored record and stopping retries once the attempt has moved or settled. `defer` moves the claimed attempt from `running` back to `queued` atomically, clears its claim, and decrements the attempt counter because capacity deferral does not consume an attempt. `requeue_running` handles single-process restart recovery without exceeding `max_attempts`. Adapters used by split worker processes must also implement `recover_stale(now, max_attempts)` with durable claim leases or heartbeats so replicas recover only expired claims and never steal live work.
 - **`maintain`, `expire_result`, and `acknowledge_artifact_deletion`.** `maintain` returns expired artifact keys for deletion and preserves succeeded metadata and artifacts until `result_expires_at`, even when `metadata_ttl` is shorter. `expire_result` moves a succeeded job with a given artifact key to `expired` atomically when storage confirms the artifact is missing or invalid, so later polls stop advertising a dead result URL. `acknowledge_artifact_deletion` clears an artifact key only after storage confirms idempotent deletion; until then, `maintain` must keep returning that key.
 - **`pending_notifications` and `acknowledge_notification`.** Terminal settlement and encrypted webhook outbox insertion must commit in one atomic transaction. Delivery is at least once, so webhook receivers should deduplicate by the stable event ID.
+- **`list`, `list_logs`, and `append_log` (optional).** Adapters that implement `list(now, *, limit, after, status, project_id)` enable `GET /v1/jobs`, and adapters that implement `list_logs(job_id, *, after, limit)` and `append_log(...)` enable `GET /v1/jobs/{id}/logs`. If an adapter omits either method, ViperCapture returns HTTP 503 for that route. Per-job logs must exclude request URLs, headers, cookies, HTML, Markdown, and webhook URLs.
 
 ViperCapture throttles maintenance to one shared run per process per polling interval (at least 1 second), so status polling does not scan the provider on every request. The result endpoint holds one bounded download slot until streaming finishes to cap memory held by concurrent downloads.
 

@@ -3387,7 +3387,7 @@ Commands (run `vipercapture <command> --help` for details):
   diff           Compare two images via /v1/diff and save a visual-diff ZIP.
   baseline       Manage visual baselines (save, list, delete, compare).
   bulk           Submit batch async render jobs to /v1/jobs/bulk.
-  job            Inspect, cancel, or download async jobs (/v1/jobs).
+  job            List, inspect, read logs for, cancel, or download async jobs (/v1/jobs).
   schedule       Manage cron schedules (create, list, get, update, delete).
   profile        Manage encrypted browser profiles (create, import, delete).
   sign           Generate an HMAC-signed render URL (/v1/signed-url).
