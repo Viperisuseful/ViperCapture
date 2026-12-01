@@ -1005,7 +1005,7 @@ class CliCommandsTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("Timed out", stderr)
         self.assertTrue(seen_timeouts)
-        self.assertTrue(all(t <= 0.05 for t in seen_timeouts))
+        self.assertTrue(all(0 < t <= 0.05 + 1e-6 for t in seen_timeouts), seen_timeouts)
 
         # Validation failures
         self.assertEqual(self._run(["job", "logs", "job-42", "--lines", "-1", "--server", self.server])[0], 2)
