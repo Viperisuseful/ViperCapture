@@ -35,8 +35,10 @@ from .async_jobs import (
     JobDeferred,
     RenderedArtifact,
     current_job,
+    job_cursor,
     load_providers,
     public_job_document,
+    public_job_log_entry,
     settings_from_environment,
 )
 from .bulk_jobs import (
@@ -1949,10 +1951,19 @@ async def _render_async_image(payload: RenderRequest) -> RenderedArtifact:
         if not project_acquired:
             raise JobDeferred()
     cache = getattr(app.state, "render_cache", None)
+    job_service = getattr(app.state, "async_jobs", None)
     try:
         if payload.cache and cache is not None:
             cached = await cache.get(payload, project_id)
             if cached is not None:
+                if job is not None and job_service is not None:
+                    await job_service.record_log(
+                        job.id,
+                        level="info",
+                        event="render.cache_hit",
+                        message="Served from render cache.",
+                        attempt=job.attempt_count,
+                    )
                 _record_render_metrics(
                     payload,
                     cache_hit=True,
@@ -1985,6 +1996,16 @@ async def _render_async_image(payload: RenderRequest) -> RenderedArtifact:
             _track_browser_use(app, browser)
             tracked = True
             engine = _render_engine()
+            if job is not None and job_service is not None:
+                await job_service.record_log(
+                    job.id,
+                    level="info",
+                    event="render.started",
+                    message=(
+                        f"Rendering {payload.output.value} with {payload.engine.value}."
+                    ),
+                    attempt=job.attempt_count,
+                )
             render_started = time.perf_counter()
             try:
                 render_attempted = True
@@ -2009,6 +2030,26 @@ async def _render_async_image(payload: RenderRequest) -> RenderedArtifact:
             if cache_hit
             else round((time.perf_counter() - render_started) * 1000)
         )
+        if job is not None and job_service is not None:
+            if cache_hit:
+                await job_service.record_log(
+                    job.id,
+                    level="info",
+                    event="render.cache_hit",
+                    message="Served from render cache.",
+                    attempt=job.attempt_count,
+                )
+            else:
+                await job_service.record_log(
+                    job.id,
+                    level="info",
+                    event="render.completed",
+                    message=(
+                        f"Render completed ({render_ms} ms, "
+                        f"{len(artifact.body)} bytes, {artifact.media_type})."
+                    ),
+                    attempt=job.attempt_count,
+                )
         _record_render_metrics(
             payload,
             cache_hit=cache_hit,
@@ -3005,6 +3046,48 @@ async def delete_schedule(schedule_id: UUID, request: Request) -> Response:
     return Response(status_code=204)
 
 
+@app.get("/v1/jobs")
+async def list_render_jobs(
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    after: Annotated[str | None, Query(max_length=256)] = None,
+    status: Annotated[
+        Literal["queued", "running", "succeeded", "failed", "cancelled", "expired"] | None,
+        Query(),
+    ] = None,
+) -> JSONResponse:
+    service = _async_job_service()
+    if CONTROL_ENABLED and not request.state.is_admin:
+        project_id = getattr(request.state, "project_id", None)
+        if project_id is None:
+            return JSONResponse(
+                {"count": 0, "jobs": [], "next_cursor": None},
+                headers={"Cache-Control": "private, no-store"},
+            )
+        records = await service.list(
+            limit=limit + 1,
+            after=after,
+            status=status,
+            project_id=project_id,
+        )
+    else:
+        records = await service.list(
+            limit=limit + 1,
+            after=after,
+            status=status,
+        )
+    has_more = len(records) > limit
+    records = records[:limit]
+    return JSONResponse(
+        {
+            "count": len(records),
+            "jobs": [public_job_document(item) for item in records],
+            "next_cursor": job_cursor(records[-1]) if has_more else None,
+        },
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
 @app.get("/v1/jobs/{job_id}")
 async def read_render_job(job_id: UUID, request: Request = None) -> JSONResponse:
     await _require_resource(request, "job", str(job_id))
@@ -3018,6 +3101,44 @@ async def read_render_job(job_id: UUID, request: Request = None) -> JSONResponse
         )
     return JSONResponse(
         public_job_document(job),
+        headers={"Cache-Control": "private, no-store"},
+    )
+
+
+@app.get("/v1/jobs/{job_id}/logs")
+async def read_render_job_logs(
+    job_id: UUID,
+    request: Request,
+    after: Annotated[int | None, Query(ge=0, le=9_223_372_036_854_775_807)] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+) -> JSONResponse:
+    await _require_resource(request, "job", str(job_id))
+    service = _async_job_service()
+    job = await service.get(str(job_id))
+    if job is None:
+        raise RenderError(
+            "job_not_found",
+            "The async job was not found.",
+            404,
+            False,
+        )
+    entries = await service.logs(str(job_id), after=after, limit=limit + 1)
+    has_more = len(entries) > limit
+    entries = entries[:limit]
+    next_after = entries[-1].seq if entries else after
+    webhook_pending = bool(
+        job.webhook_payload is not None and job.webhook_event_status is not None
+    )
+    return JSONResponse(
+        {
+            "job_id": job.id,
+            "status": job.status,
+            "webhook_pending": webhook_pending,
+            "count": len(entries),
+            "logs": [public_job_log_entry(entry) for entry in entries],
+            "next_after": next_after,
+            "has_more": has_more,
+        },
         headers={"Cache-Control": "private, no-store"},
     )
 

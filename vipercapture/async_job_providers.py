@@ -21,12 +21,17 @@ from .async_jobs import (
     ArtifactExpiredError,
     ArtifactStoreConfig,
     IdempotencyConflictError,
+    JOB_STATUSES,
     JobConflictError,
+    JobLogEntry,
     JobRecord,
     JobStoreConfig,
+    MAX_JOB_LOG_ENTRIES,
     QueueFullError,
     StoredArtifact,
     _ensure_private_directory,
+    parse_job_cursor,
+    sanitize_log_error_code,
 )
 
 UTC = timezone.utc
@@ -253,6 +258,20 @@ class SQLiteJobStore:
                 ON async_jobs(status, available_at, created_at);
             CREATE INDEX IF NOT EXISTS async_jobs_cleanup_idx
                 ON async_jobs(completed_at);
+            CREATE INDEX IF NOT EXISTS async_jobs_list_idx
+                ON async_jobs(created_at DESC, id DESC);
+            CREATE TABLE IF NOT EXISTS async_job_logs (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                level TEXT NOT NULL,
+                event TEXT NOT NULL,
+                attempt INTEGER NOT NULL DEFAULT 0,
+                message TEXT NOT NULL,
+                FOREIGN KEY(job_id) REFERENCES async_jobs(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS async_job_logs_job_idx
+                ON async_job_logs(job_id, seq);
             CREATE TABLE IF NOT EXISTS async_bulk_idempotency (
                 idempotency_key TEXT PRIMARY KEY,
                 request_fingerprint BLOB NOT NULL,
@@ -370,24 +389,83 @@ class SQLiteJobStore:
             ),
         )
 
-    async def create(self, job: JobRecord, active_limit: int) -> JobRecord:
-        return await self._run(
-            self._create,
-            job,
-            active_limit,
-            conditional_scrub=True,
+    @staticmethod
+    def _log_from_row(row: sqlite3.Row) -> JobLogEntry:
+        return JobLogEntry(
+            seq=int(row["seq"]),
+            job_id=str(row["job_id"]),
+            created_at=_datetime(row["created_at"]),
+            level=str(row["level"]),
+            event=str(row["event"]),
+            attempt=int(row["attempt"]),
+            message=str(row["message"]),
         )
 
+    @staticmethod
+    def _append_log_row(
+        connection: sqlite3.Connection,
+        job_id: str,
+        created_at: float,
+        level: str,
+        event: str,
+        attempt: int,
+        message: str,
+    ) -> None:
+        connection.execute(
+            """
+            INSERT INTO async_job_logs (
+                job_id, created_at, level, event, attempt, message
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                job_id,
+                created_at,
+                level[:16],
+                event[:64],
+                max(0, int(attempt)),
+                message[:512],
+            ),
+        )
+        count = int(
+            connection.execute(
+                "SELECT count(*) FROM async_job_logs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()[0]
+        )
+        overflow = count - MAX_JOB_LOG_ENTRIES
+        if overflow > 0:
+            connection.execute(
+                """
+                DELETE FROM async_job_logs
+                WHERE seq IN (
+                    SELECT seq FROM async_job_logs
+                    WHERE job_id = ?
+                    ORDER BY seq ASC
+                    LIMIT ?
+                )
+                """,
+                (job_id, overflow),
+            )
+
     @classmethod
-    def _create(
+    def _expire_overdue_jobs(
         cls,
         connection: sqlite3.Connection,
-        job: JobRecord,
-        active_limit: int,
-    ) -> tuple[JobRecord, bool]:
-        connection.execute("BEGIN IMMEDIATE")
-        try:
-            current = _epoch(job.created_at)
+        current: float,
+        *,
+        job_id: str | None = None,
+    ) -> int:
+        if job_id is None:
+            overdue_queued = connection.execute(
+                "SELECT id, attempt_count FROM async_jobs "
+                "WHERE status = 'queued' AND queue_expires_at <= ?",
+                (current,),
+            ).fetchall()
+            overdue_results = connection.execute(
+                "SELECT id, attempt_count FROM async_jobs "
+                "WHERE status = 'succeeded' AND result_expires_at <= ?",
+                (current,),
+            ).fetchall()
             expired_queue = connection.execute(
                 """
                 UPDATE async_jobs
@@ -417,6 +495,88 @@ class SQLiteJobStore:
                 """,
                 (current,),
             )
+        else:
+            overdue_queued = connection.execute(
+                "SELECT id, attempt_count FROM async_jobs "
+                "WHERE id = ? AND status = 'queued' AND queue_expires_at <= ?",
+                (job_id, current),
+            ).fetchall()
+            overdue_results = connection.execute(
+                "SELECT id, attempt_count FROM async_jobs "
+                "WHERE id = ? AND status = 'succeeded' AND result_expires_at <= ?",
+                (job_id, current),
+            ).fetchall()
+            expired_queue = connection.execute(
+                """
+                UPDATE async_jobs
+                SET status = 'expired', payload = NULL,
+                    webhook_event_status = CASE
+                        WHEN webhook_payload IS NOT NULL THEN 'failed'
+                        ELSE NULL END,
+                    webhook_attempt_count = 0,
+                    webhook_available_at = CASE
+                        WHEN webhook_payload IS NOT NULL THEN ? ELSE NULL END,
+                    completed_at = ?,
+                    error_code = 'job_queue_expired',
+                    error_message = 'The job expired before a worker could start it.',
+                    error_retryable = 1
+                WHERE id = ? AND status = 'queued' AND queue_expires_at <= ?
+                """,
+                (current, current, job_id, current),
+            )
+            connection.execute(
+                """
+                UPDATE async_jobs
+                SET status = 'expired',
+                    error_code = 'async_result_expired',
+                    error_message = 'The async job result is no longer available.',
+                    error_retryable = 0
+                WHERE id = ? AND status = 'succeeded'
+                  AND result_expires_at <= ?
+                """,
+                (job_id, current),
+            )
+        for row in overdue_queued:
+            cls._append_log_row(
+                connection,
+                row["id"],
+                current,
+                "warning",
+                "job.expired",
+                int(row["attempt_count"]),
+                "Job expired (job_queue_expired): The job expired before a worker could start it.",
+            )
+        for row in overdue_results:
+            cls._append_log_row(
+                connection,
+                row["id"],
+                current,
+                "warning",
+                "job.expired",
+                int(row["attempt_count"]),
+                "Job expired (async_result_expired): The async job result is no longer available.",
+            )
+        return int(expired_queue.rowcount)
+
+    async def create(self, job: JobRecord, active_limit: int) -> JobRecord:
+        return await self._run(
+            self._create,
+            job,
+            active_limit,
+            conditional_scrub=True,
+        )
+
+    @classmethod
+    def _create(
+        cls,
+        connection: sqlite3.Connection,
+        job: JobRecord,
+        active_limit: int,
+    ) -> tuple[JobRecord, bool]:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            current = _epoch(job.created_at)
+            expired_queue_count = cls._expire_overdue_jobs(connection, current)
             existing = None
             if job.idempotency_key is not None:
                 existing = connection.execute(
@@ -435,7 +595,7 @@ class SQLiteJobStore:
                 ):
                     raise IdempotencyConflictError
                 connection.execute("COMMIT")
-                return cls._from_row(existing), bool(expired_queue.rowcount)
+                return cls._from_row(existing), bool(expired_queue_count)
             active = connection.execute(
                 """
                 SELECT count(*) FROM async_jobs
@@ -466,8 +626,17 @@ class SQLiteJobStore:
                     job.request_fingerprint,
                 ),
             )
+            cls._append_log_row(
+                connection,
+                job.id,
+                current,
+                "info",
+                "job.queued",
+                0,
+                "Job queued.",
+            )
             connection.execute("COMMIT")
-            return job, bool(expired_queue.rowcount)
+            return job, bool(expired_queue_count)
         except BaseException:
             if connection.in_transaction:
                 connection.execute("ROLLBACK")
@@ -508,6 +677,11 @@ class SQLiteJobStore:
             if existing is not None:
                 connection.execute("COMMIT")
                 return cls._from_row(existing), False
+            exhausted_rows = connection.execute(
+                "SELECT id, attempt_count FROM async_jobs "
+                "WHERE status = 'queued' AND attempt_count >= ?",
+                (max_attempts,),
+            ).fetchall()
             exhausted_queue = connection.execute(
                 """
                 UPDATE async_jobs
@@ -526,6 +700,16 @@ class SQLiteJobStore:
                 """,
                 (current, current, max_attempts),
             )
+            for exhausted_row in exhausted_rows:
+                cls._append_log_row(
+                    connection,
+                    exhausted_row["id"],
+                    current,
+                    "error",
+                    "job.failed",
+                    int(exhausted_row["attempt_count"]),
+                    "Job failed (job_attempts_exhausted): The queued job exhausted its retry attempts.",
+                )
             row = connection.execute(
                 """
                 SELECT * FROM async_jobs
@@ -553,6 +737,15 @@ class SQLiteJobStore:
                 "SELECT * FROM async_jobs WHERE id = ?",
                 (row["id"],),
             ).fetchone()
+            cls._append_log_row(
+                connection,
+                row["id"],
+                current,
+                "info",
+                "job.started",
+                int(updated["attempt_count"]),
+                f"Worker claimed job (attempt {int(updated['attempt_count'])}).",
+            )
             connection.execute("COMMIT")
             return cls._from_row(updated), bool(exhausted_queue.rowcount)
         except BaseException:
@@ -713,46 +906,194 @@ class SQLiteJobStore:
         current = _epoch(now)
         connection.execute("BEGIN IMMEDIATE")
         try:
-            expired_queue = connection.execute(
-                """
-                UPDATE async_jobs
-                SET status = 'expired', payload = NULL,
-                    webhook_event_status = CASE
-                        WHEN webhook_payload IS NOT NULL THEN 'failed'
-                        ELSE NULL END,
-                    webhook_attempt_count = 0,
-                    webhook_available_at = CASE
-                        WHEN webhook_payload IS NOT NULL THEN ? ELSE NULL END,
-                    completed_at = ?,
-                    error_code = 'job_queue_expired',
-                    error_message = 'The job expired before a worker could start it.',
-                    error_retryable = 1
-                WHERE id = ? AND status = 'queued' AND queue_expires_at <= ?
-                """,
-                (current, current, job_id, current),
-            )
-            connection.execute(
-                """
-                UPDATE async_jobs
-                SET status = 'expired',
-                    error_code = 'async_result_expired',
-                    error_message = 'The async job result is no longer available.',
-                    error_retryable = 0
-                WHERE id = ? AND status = 'succeeded'
-                  AND result_expires_at <= ?
-                """,
-                (job_id, current),
+            expired_queue_count = cls._expire_overdue_jobs(
+                connection, current, job_id=job_id
             )
             row = connection.execute(
                 "SELECT * FROM async_jobs WHERE id = ?",
                 (job_id,),
             ).fetchone()
             connection.execute("COMMIT")
-            return cls._from_row(row), bool(expired_queue.rowcount)
+            return cls._from_row(row), bool(expired_queue_count)
         except BaseException:
             if connection.in_transaction:
                 connection.execute("ROLLBACK")
             raise
+
+    async def list(
+        self,
+        now: datetime,
+        *,
+        limit: int = 50,
+        after: str | None = None,
+        status: str | None = None,
+        project_id: str | None = None,
+    ) -> list[JobRecord]:
+        cursor = parse_job_cursor(after) if after is not None else None
+        if status is not None and status not in JOB_STATUSES:
+            raise ValueError(f"invalid job status: {status}")
+        return await self._run(
+            self._list,
+            now,
+            max(1, min(int(limit), 101)),
+            cursor,
+            status,
+            project_id,
+            conditional_scrub=True,
+        )
+
+    @classmethod
+    def _list(
+        cls,
+        connection: sqlite3.Connection,
+        now: datetime,
+        limit: int,
+        cursor: tuple[datetime, str] | None,
+        status: str | None,
+        project_id: str | None,
+    ) -> tuple[list[JobRecord], bool]:
+        current = _epoch(now)
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            expired_queue_count = cls._expire_overdue_jobs(connection, current)
+            clauses: list[str] = []
+            params: list[object] = []
+            if project_id is not None:
+                prefix = f"_project-{project_id}:"
+                clauses.append(
+                    "substr(coalesce(correlation_id, request_id), 1, length(?)) = ?"
+                )
+                params.extend([prefix, prefix])
+            if status is not None:
+                clauses.append("status = ?")
+                params.append(status)
+            if cursor is not None:
+                cursor_created_at = _epoch(cursor[0])
+                cursor_id = cursor[1]
+                clauses.append(
+                    "(created_at < ? OR (created_at = ? AND id < ?))"
+                )
+                params.extend([cursor_created_at, cursor_created_at, cursor_id])
+            where_sql = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+            params.append(limit)
+            rows = connection.execute(
+                "SELECT id, request_id, correlation_id, idempotency_key, status, "
+                "NULL AS payload, NULL AS webhook_payload, webhook_event_status, "
+                "webhook_attempt_count, webhook_available_at, attempt_count, "
+                "available_at, queue_expires_at, created_at, started_at, "
+                "NULL AS request_fingerprint, completed_at, artifact_key, "
+                "media_type, filename, artifact_bytes, result_expires_at, "
+                "queue_ms, render_ms, error_code, error_message, error_retryable "
+                f"FROM async_jobs {where_sql}"
+                "ORDER BY created_at DESC, id DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+            connection.execute("COMMIT")
+            return [cls._from_row(row) for row in rows], bool(expired_queue_count)
+        except BaseException:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
+
+    async def append_log(
+        self,
+        job_id: str,
+        *,
+        level: str,
+        event: str,
+        message: str,
+        attempt: int = 0,
+        created_at: datetime | None = None,
+    ) -> None:
+        timestamp = _epoch(created_at or datetime.now(UTC))
+        await self._run(
+            self._append_log,
+            job_id,
+            timestamp,
+            level,
+            event,
+            attempt,
+            message,
+        )
+
+    @classmethod
+    def _append_log(
+        cls,
+        connection: sqlite3.Connection,
+        job_id: str,
+        created_at: float,
+        level: str,
+        event: str,
+        attempt: int,
+        message: str,
+    ) -> None:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            exists = connection.execute(
+                "SELECT 1 FROM async_jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            if exists is not None:
+                cls._append_log_row(
+                    connection,
+                    job_id,
+                    created_at,
+                    level,
+                    event,
+                    attempt,
+                    message,
+                )
+            connection.execute("COMMIT")
+        except BaseException:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
+
+    async def list_logs(
+        self,
+        job_id: str,
+        *,
+        after: int | None = None,
+        limit: int = 200,
+    ) -> list[JobLogEntry]:
+        return await self._run(
+            self._list_logs,
+            job_id,
+            after,
+            max(1, min(int(limit), 501)),
+        )
+
+    @classmethod
+    def _list_logs(
+        cls,
+        connection: sqlite3.Connection,
+        job_id: str,
+        after: int | None,
+        limit: int,
+    ) -> list[JobLogEntry]:
+        if after is not None:
+            rows = connection.execute(
+                """
+                SELECT seq, job_id, created_at, level, event, attempt, message
+                FROM async_job_logs
+                WHERE job_id = ? AND seq > ?
+                ORDER BY seq ASC
+                LIMIT ?
+                """,
+                (job_id, int(after), limit),
+            ).fetchall()
+        else:
+            rows = connection.execute(
+                """
+                SELECT seq, job_id, created_at, level, event, attempt, message
+                FROM async_job_logs
+                WHERE job_id = ?
+                ORDER BY seq ASC
+                LIMIT ?
+                """,
+                (job_id, limit),
+            ).fetchall()
+        return [cls._log_from_row(row) for row in rows]
 
     async def cancel(self, job_id: str, now: datetime) -> JobRecord | None:
         return await self._run(
@@ -772,6 +1113,11 @@ class SQLiteJobStore:
         connection.execute("BEGIN IMMEDIATE")
         try:
             current = _epoch(now)
+            overdue_results = connection.execute(
+                "SELECT id, attempt_count FROM async_jobs "
+                "WHERE id = ? AND status = 'succeeded' AND result_expires_at <= ?",
+                (job_id, current),
+            ).fetchall()
             connection.execute(
                 """
                 UPDATE async_jobs
@@ -784,6 +1130,16 @@ class SQLiteJobStore:
                 """,
                 (job_id, current),
             )
+            for overdue_row in overdue_results:
+                cls._append_log_row(
+                    connection,
+                    overdue_row["id"],
+                    current,
+                    "warning",
+                    "job.expired",
+                    int(overdue_row["attempt_count"]),
+                    "Job expired (async_result_expired): The async job result is no longer available.",
+                )
             row = connection.execute(
                 "SELECT * FROM async_jobs WHERE id = ?",
                 (job_id,),
@@ -813,6 +1169,15 @@ class SQLiteJobStore:
                         """,
                         (current, current, job_id),
                     )
+                    cls._append_log_row(
+                        connection,
+                        job_id,
+                        current,
+                        "warning",
+                        "job.expired",
+                        int(row["attempt_count"]),
+                        "Job expired (job_queue_expired): The job expired before a worker could start it.",
+                    )
                 else:
                     connection.execute(
                         """
@@ -831,6 +1196,15 @@ class SQLiteJobStore:
                         WHERE id = ?
                         """,
                         (current, current, job_id),
+                    )
+                    cls._append_log_row(
+                        connection,
+                        job_id,
+                        current,
+                        "info",
+                        "job.cancelled",
+                        int(row["attempt_count"]),
+                        "Job cancelled.",
                     )
             updated = connection.execute(
                 "SELECT * FROM async_jobs WHERE id = ?",
@@ -859,94 +1233,26 @@ class SQLiteJobStore:
             connection: sqlite3.Connection,
         ) -> tuple[JobRecord, bool]:
             current = datetime.now(UTC).timestamp()
-            existing = connection.execute(
-                "SELECT * FROM async_jobs WHERE id = ?",
-                (job_id,),
-            ).fetchone()
-            if (
-                existing is not None
-                and existing["status"] == "succeeded"
-                and existing["attempt_count"] == expected_attempt
-            ):
-                expected = (
-                    artifact_key,
-                    media_type,
-                    filename,
-                    artifact_bytes,
-                    _epoch(result_expires_at),
-                    queue_ms,
-                )
-                actual = (
-                    existing["artifact_key"],
-                    existing["media_type"],
-                    existing["filename"],
-                    existing["artifact_bytes"],
-                    existing["result_expires_at"],
-                    existing["queue_ms"],
-                )
-                if actual != expected:
-                    raise JobConflictError
-                return self._from_row(existing), False
-            if _epoch(result_expires_at) <= current:
-                raise ArtifactExpiredError
-            running = connection.execute(
-                """
-                SELECT started_at FROM async_jobs
-                WHERE id = ? AND status = 'running' AND attempt_count = ?
-                """,
-                (job_id, expected_attempt),
-            ).fetchone()
-            render_ms = (
-                max(0, round((current - running["started_at"]) * 1000))
-                if running is not None and running["started_at"] is not None
-                else 0
-            )
-            updated = connection.execute(
-                """
-                UPDATE async_jobs
-                SET status = 'succeeded', payload = NULL,
-                    webhook_event_status = CASE
-                        WHEN webhook_payload IS NOT NULL THEN 'succeeded'
-                        ELSE NULL END,
-                    webhook_attempt_count = 0,
-                    webhook_available_at = CASE
-                        WHEN webhook_payload IS NOT NULL THEN ? ELSE NULL END,
-                    artifact_key = ?,
-                    media_type = ?, filename = ?, artifact_bytes = ?,
-                    result_expires_at = ?, queue_ms = ?, render_ms = ?,
-                    completed_at = ?, error_code = NULL, error_message = NULL,
-                    error_retryable = NULL
-                WHERE id = ? AND status = 'running' AND attempt_count = ?
-                """,
-                (
-                    current,
-                    artifact_key,
-                    media_type,
-                    filename,
-                    artifact_bytes,
-                    _epoch(result_expires_at),
-                    queue_ms,
-                    render_ms,
-                    current,
-                    job_id,
-                    expected_attempt,
-                ),
-            )
-            if updated.rowcount != 1:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
                 existing = connection.execute(
                     "SELECT * FROM async_jobs WHERE id = ?",
                     (job_id,),
                 ).fetchone()
-                expected = (
-                    artifact_key,
-                    media_type,
-                    filename,
-                    artifact_bytes,
-                    _epoch(result_expires_at),
-                    queue_ms,
-                )
-                actual = (
-                    (
+                if (
+                    existing is not None
+                    and existing["status"] == "succeeded"
+                    and existing["attempt_count"] == expected_attempt
+                ):
+                    expected = (
+                        artifact_key,
+                        media_type,
+                        filename,
+                        artifact_bytes,
+                        _epoch(result_expires_at),
+                        queue_ms,
+                    )
+                    actual = (
                         existing["artifact_key"],
                         existing["media_type"],
                         existing["filename"],
@@ -954,21 +1260,110 @@ class SQLiteJobStore:
                         existing["result_expires_at"],
                         existing["queue_ms"],
                     )
-                    if (
-                        existing is not None
-                        and existing["status"] == "succeeded"
-                        and existing["attempt_count"] == expected_attempt
-                    )
-                    else None
+                    if actual != expected:
+                        raise JobConflictError
+                    connection.execute("COMMIT")
+                    return self._from_row(existing), False
+                if _epoch(result_expires_at) <= current:
+                    raise ArtifactExpiredError
+                running = connection.execute(
+                    """
+                    SELECT started_at FROM async_jobs
+                    WHERE id = ? AND status = 'running' AND attempt_count = ?
+                    """,
+                    (job_id, expected_attempt),
+                ).fetchone()
+                render_ms = (
+                    max(0, round((current - running["started_at"]) * 1000))
+                    if running is not None and running["started_at"] is not None
+                    else 0
                 )
-                if actual != expected:
-                    raise JobConflictError
-                return self._from_row(existing), False
-            row = connection.execute(
-                "SELECT * FROM async_jobs WHERE id = ?",
-                (job_id,),
-            ).fetchone()
-            return self._from_row(row), True
+                updated = connection.execute(
+                    """
+                    UPDATE async_jobs
+                    SET status = 'succeeded', payload = NULL,
+                        webhook_event_status = CASE
+                            WHEN webhook_payload IS NOT NULL THEN 'succeeded'
+                            ELSE NULL END,
+                        webhook_attempt_count = 0,
+                        webhook_available_at = CASE
+                            WHEN webhook_payload IS NOT NULL THEN ? ELSE NULL END,
+                        artifact_key = ?,
+                        media_type = ?, filename = ?, artifact_bytes = ?,
+                        result_expires_at = ?, queue_ms = ?, render_ms = ?,
+                        completed_at = ?, error_code = NULL, error_message = NULL,
+                        error_retryable = NULL
+                    WHERE id = ? AND status = 'running' AND attempt_count = ?
+                    """,
+                    (
+                        current,
+                        artifact_key,
+                        media_type,
+                        filename,
+                        artifact_bytes,
+                        _epoch(result_expires_at),
+                        queue_ms,
+                        render_ms,
+                        current,
+                        job_id,
+                        expected_attempt,
+                    ),
+                )
+                if updated.rowcount != 1:
+                    existing = connection.execute(
+                        "SELECT * FROM async_jobs WHERE id = ?",
+                        (job_id,),
+                    ).fetchone()
+                    expected = (
+                        artifact_key,
+                        media_type,
+                        filename,
+                        artifact_bytes,
+                        _epoch(result_expires_at),
+                        queue_ms,
+                    )
+                    actual = (
+                        (
+                            existing["artifact_key"],
+                            existing["media_type"],
+                            existing["filename"],
+                            existing["artifact_bytes"],
+                            existing["result_expires_at"],
+                            existing["queue_ms"],
+                        )
+                        if (
+                            existing is not None
+                            and existing["status"] == "succeeded"
+                            and existing["attempt_count"] == expected_attempt
+                        )
+                        else None
+                    )
+                    if actual != expected:
+                        raise JobConflictError
+                    connection.execute("COMMIT")
+                    return self._from_row(existing), False
+                self._append_log_row(
+                    connection,
+                    job_id,
+                    current,
+                    "info",
+                    "job.succeeded",
+                    expected_attempt,
+                    (
+                        f"Job succeeded (queue {queue_ms} ms, render {render_ms} ms, "
+                        f"{artifact_bytes} bytes)."
+                    ),
+                )
+                row = connection.execute(
+                    "SELECT * FROM async_jobs WHERE id = ?",
+                    (job_id,),
+                ).fetchone()
+                connection.execute("COMMIT")
+                return self._from_row(row), True
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
 
         return await self._run(operation, conditional_scrub=True)
 
@@ -987,57 +1382,74 @@ class SQLiteJobStore:
             code_value = code[:64]
             message_value = message[:256]
             completed_at = datetime.now(UTC).timestamp()
-            updated = connection.execute(
-                """
-                UPDATE async_jobs
-                SET status = 'failed', payload = NULL,
-                    webhook_event_status = CASE
-                        WHEN webhook_payload IS NOT NULL THEN 'failed'
-                        ELSE NULL END,
-                    webhook_attempt_count = 0,
-                    webhook_available_at = CASE
-                        WHEN webhook_payload IS NOT NULL THEN ? ELSE NULL END,
-                    completed_at = ?,
-                    error_code = ?, error_message = ?, error_retryable = ?
-                WHERE id = ? AND status = 'running' AND attempt_count = ?
-                """,
-                (
-                    completed_at,
-                    completed_at,
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                updated = connection.execute(
+                    """
+                    UPDATE async_jobs
+                    SET status = 'failed', payload = NULL,
+                        webhook_event_status = CASE
+                            WHEN webhook_payload IS NOT NULL THEN 'failed'
+                            ELSE NULL END,
+                        webhook_attempt_count = 0,
+                        webhook_available_at = CASE
+                            WHEN webhook_payload IS NOT NULL THEN ? ELSE NULL END,
+                        completed_at = ?,
+                        error_code = ?, error_message = ?, error_retryable = ?
+                    WHERE id = ? AND status = 'running' AND attempt_count = ?
+                    """,
+                    (
+                        completed_at,
+                        completed_at,
+                        code_value,
+                        message_value,
+                        retryable,
+                        job_id,
+                        expected_attempt,
+                    ),
+                )
+                if updated.rowcount == 1:
+                    self._append_log_row(
+                        connection,
+                        job_id,
+                        completed_at,
+                        "error",
+                        "job.failed",
+                        expected_attempt,
+                        f"Job failed ({sanitize_log_error_code(code_value)}).",
+                    )
+                    connection.execute("COMMIT")
+                    return None, True
+                existing = connection.execute(
+                    "SELECT * FROM async_jobs WHERE id = ?",
+                    (job_id,),
+                ).fetchone()
+                expected = (
                     code_value,
                     message_value,
-                    retryable,
-                    job_id,
-                    expected_attempt,
-                ),
-            )
-            if updated.rowcount == 1:
-                return None, True
-            existing = connection.execute(
-                "SELECT * FROM async_jobs WHERE id = ?",
-                (job_id,),
-            ).fetchone()
-            expected = (
-                code_value,
-                message_value,
-                bool(retryable),
-            )
-            actual = (
-                (
-                    existing["error_code"],
-                    existing["error_message"],
-                    bool(existing["error_retryable"]),
+                    bool(retryable),
                 )
-                if (
-                    existing is not None
-                    and existing["status"] == "failed"
-                    and existing["attempt_count"] == expected_attempt
+                actual = (
+                    (
+                        existing["error_code"],
+                        existing["error_message"],
+                        bool(existing["error_retryable"]),
+                    )
+                    if (
+                        existing is not None
+                        and existing["status"] == "failed"
+                        and existing["attempt_count"] == expected_attempt
+                    )
+                    else None
                 )
-                else None
-            )
-            if actual != expected:
-                raise JobConflictError
-            return None, False
+                if actual != expected:
+                    raise JobConflictError
+                connection.execute("COMMIT")
+                return None, False
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
 
         await self._run(operation, conditional_scrub=True)
 
@@ -1050,56 +1462,110 @@ class SQLiteJobStore:
             connection: sqlite3.Connection,
         ) -> tuple[int, bool]:
             current = _epoch(now)
-            expired = connection.execute(
-                """
-                UPDATE async_jobs
-                SET status = 'expired', payload = NULL,
-                    webhook_event_status = CASE
-                        WHEN webhook_payload IS NOT NULL THEN 'failed'
-                        ELSE NULL END,
-                    webhook_attempt_count = 0,
-                    webhook_available_at = CASE
-                        WHEN webhook_payload IS NOT NULL THEN ? ELSE NULL END,
-                    completed_at = ?,
-                    error_code = 'job_queue_expired',
-                    error_message = 'The job expired before a worker could restart it.',
-                    error_retryable = 1
-                WHERE status = 'running' AND queue_expires_at <= ?
-                """,
-                (current, current, current),
-            ).rowcount
-            exhausted = connection.execute(
-                """
-                UPDATE async_jobs
-                SET status = 'failed', payload = NULL,
-                    webhook_event_status = CASE
-                        WHEN webhook_payload IS NOT NULL THEN 'failed'
-                        ELSE NULL END,
-                    webhook_attempt_count = 0,
-                    webhook_available_at = CASE
-                        WHEN webhook_payload IS NOT NULL THEN ? ELSE NULL END,
-                    completed_at = ?,
-                    error_code = 'job_attempts_exhausted',
-                    error_message = 'The interrupted job exhausted its retry attempts.',
-                    error_retryable = 0
-                WHERE status = 'running' AND queue_expires_at > ?
-                  AND attempt_count >= ?
-                """,
-                (current, current, current, max_attempts),
-            ).rowcount
-            requeued = connection.execute(
-                """
-                UPDATE async_jobs
-                SET status = 'queued', available_at = ?, claim_token = NULL
-                WHERE status = 'running' AND queue_expires_at > ?
-                  AND attempt_count < ?
-                """,
-                (current, current, max_attempts),
-            ).rowcount
-            return (
-                int(expired) + int(exhausted) + int(requeued),
-                bool(expired or exhausted),
-            )
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                expired_rows = connection.execute(
+                    "SELECT id, attempt_count FROM async_jobs "
+                    "WHERE status = 'running' AND queue_expires_at <= ?",
+                    (current,),
+                ).fetchall()
+                expired = connection.execute(
+                    """
+                    UPDATE async_jobs
+                    SET status = 'expired', payload = NULL,
+                        webhook_event_status = CASE
+                            WHEN webhook_payload IS NOT NULL THEN 'failed'
+                            ELSE NULL END,
+                        webhook_attempt_count = 0,
+                        webhook_available_at = CASE
+                            WHEN webhook_payload IS NOT NULL THEN ? ELSE NULL END,
+                        completed_at = ?,
+                        error_code = 'job_queue_expired',
+                        error_message = 'The job expired before a worker could restart it.',
+                        error_retryable = 1
+                    WHERE status = 'running' AND queue_expires_at <= ?
+                    """,
+                    (current, current, current),
+                ).rowcount
+                for row in expired_rows:
+                    self._append_log_row(
+                        connection,
+                        row["id"],
+                        current,
+                        "warning",
+                        "job.expired",
+                        int(row["attempt_count"]),
+                        "Job expired (job_queue_expired): The job expired before a worker could restart it.",
+                    )
+                exhausted_rows = connection.execute(
+                    "SELECT id, attempt_count FROM async_jobs "
+                    "WHERE status = 'running' AND queue_expires_at > ? "
+                    "AND attempt_count >= ?",
+                    (current, max_attempts),
+                ).fetchall()
+                exhausted = connection.execute(
+                    """
+                    UPDATE async_jobs
+                    SET status = 'failed', payload = NULL,
+                        webhook_event_status = CASE
+                            WHEN webhook_payload IS NOT NULL THEN 'failed'
+                            ELSE NULL END,
+                        webhook_attempt_count = 0,
+                        webhook_available_at = CASE
+                            WHEN webhook_payload IS NOT NULL THEN ? ELSE NULL END,
+                        completed_at = ?,
+                        error_code = 'job_attempts_exhausted',
+                        error_message = 'The interrupted job exhausted its retry attempts.',
+                        error_retryable = 0
+                    WHERE status = 'running' AND queue_expires_at > ?
+                      AND attempt_count >= ?
+                    """,
+                    (current, current, current, max_attempts),
+                ).rowcount
+                for row in exhausted_rows:
+                    self._append_log_row(
+                        connection,
+                        row["id"],
+                        current,
+                        "error",
+                        "job.failed",
+                        int(row["attempt_count"]),
+                        "Job failed (job_attempts_exhausted): The interrupted job exhausted its retry attempts.",
+                    )
+                requeued_rows = connection.execute(
+                    "SELECT id, attempt_count FROM async_jobs "
+                    "WHERE status = 'running' AND queue_expires_at > ? "
+                    "AND attempt_count < ?",
+                    (current, max_attempts),
+                ).fetchall()
+                requeued = connection.execute(
+                    """
+                    UPDATE async_jobs
+                    SET status = 'queued', available_at = ?, claim_token = NULL
+                    WHERE status = 'running' AND queue_expires_at > ?
+                      AND attempt_count < ?
+                    """,
+                    (current, current, max_attempts),
+                ).rowcount
+                for row in requeued_rows:
+                    self._append_log_row(
+                        connection,
+                        row["id"],
+                        current,
+                        "warning",
+                        "job.requeued",
+                        int(row["attempt_count"]),
+                        "Interrupted job requeued on startup.",
+                    )
+                connection.execute("COMMIT")
+                return (
+                    int(expired) + int(exhausted) + int(requeued),
+                    bool(expired or exhausted),
+                )
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
 
         return await self._run(operation, conditional_scrub=True)
 
@@ -1113,44 +1579,71 @@ class SQLiteJobStore:
             connection: sqlite3.Connection,
         ) -> tuple[None, bool]:
             current = _epoch(available_at)
-            updated = connection.execute(
-                """
-                UPDATE async_jobs
-                SET status = 'queued', available_at = ?
-                WHERE id = ? AND status = 'running'
-                  AND attempt_count = ? AND queue_expires_at > ?
-                """,
-                (current, job_id, expected_attempt, current),
-            )
-            expired = 0
-            if updated.rowcount == 0:
-                completed_at = datetime.now(UTC).timestamp()
-                expired = connection.execute(
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                updated = connection.execute(
                     """
                     UPDATE async_jobs
-                    SET status = 'expired', payload = NULL,
-                        webhook_event_status = CASE
-                            WHEN webhook_payload IS NOT NULL THEN 'failed'
-                            ELSE NULL END,
-                        webhook_attempt_count = 0,
-                        webhook_available_at = CASE
-                            WHEN webhook_payload IS NOT NULL THEN ? ELSE NULL END,
-                        completed_at = ?,
-                        error_code = 'job_queue_expired',
-                        error_message = 'The interrupted job expired.',
-                        error_retryable = 1
+                    SET status = 'queued', available_at = ?
                     WHERE id = ? AND status = 'running'
-                      AND attempt_count = ? AND queue_expires_at <= ?
+                      AND attempt_count = ? AND queue_expires_at > ?
                     """,
-                    (
-                        completed_at,
-                        completed_at,
+                    (current, job_id, expected_attempt, current),
+                )
+                if updated.rowcount == 1:
+                    self._append_log_row(
+                        connection,
                         job_id,
+                        datetime.now(UTC).timestamp(),
+                        "warning",
+                        "job.requeued",
                         expected_attempt,
-                        current,
-                    ),
-                ).rowcount
-            return None, bool(expired)
+                        "Job requeued for retry.",
+                    )
+                expired = 0
+                if updated.rowcount == 0:
+                    completed_at = datetime.now(UTC).timestamp()
+                    expired = connection.execute(
+                        """
+                        UPDATE async_jobs
+                        SET status = 'expired', payload = NULL,
+                            webhook_event_status = CASE
+                                WHEN webhook_payload IS NOT NULL THEN 'failed'
+                                ELSE NULL END,
+                            webhook_attempt_count = 0,
+                            webhook_available_at = CASE
+                                WHEN webhook_payload IS NOT NULL THEN ? ELSE NULL END,
+                            completed_at = ?,
+                            error_code = 'job_queue_expired',
+                            error_message = 'The interrupted job expired.',
+                            error_retryable = 1
+                        WHERE id = ? AND status = 'running'
+                          AND attempt_count = ? AND queue_expires_at <= ?
+                        """,
+                        (
+                            completed_at,
+                            completed_at,
+                            job_id,
+                            expected_attempt,
+                            current,
+                        ),
+                    ).rowcount
+                    if expired:
+                        self._append_log_row(
+                            connection,
+                            job_id,
+                            completed_at,
+                            "warning",
+                            "job.expired",
+                            expected_attempt,
+                            "Job expired (job_queue_expired): The interrupted job expired.",
+                        )
+                connection.execute("COMMIT")
+                return None, bool(expired)
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
 
         await self._run(operation, conditional_scrub=True)
 
@@ -1161,20 +1654,49 @@ class SQLiteJobStore:
         available_at: datetime,
     ) -> None:
         def operation(connection: sqlite3.Connection) -> None:
-            updated = connection.execute(
-                """
-                UPDATE async_jobs
-                SET status = 'queued', available_at = ?,
-                    attempt_count = attempt_count - 1, claim_token = NULL,
-                    started_at = NULL
-                WHERE id = ? AND status = 'running' AND attempt_count = ?
-                """,
-                (_epoch(available_at), job_id, expected_attempt),
-            )
-            if updated.rowcount != 1:
-                connection.rollback()
-                raise JobConflictError
-            connection.commit()
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                updated = connection.execute(
+                    """
+                    UPDATE async_jobs
+                    SET status = 'queued', available_at = ?,
+                        attempt_count = attempt_count - 1, claim_token = NULL,
+                        started_at = NULL
+                    WHERE id = ? AND status = 'running' AND attempt_count = ?
+                    """,
+                    (_epoch(available_at), job_id, expected_attempt),
+                )
+                if updated.rowcount != 1:
+                    raise JobConflictError
+                recent = connection.execute(
+                    "SELECT seq, event FROM async_job_logs "
+                    "WHERE job_id = ? ORDER BY seq DESC LIMIT 2",
+                    (job_id,),
+                ).fetchall()
+                if (
+                    len(recent) == 2
+                    and recent[0]["event"] == "job.started"
+                    and recent[1]["event"] == "job.deferred"
+                ):
+                    connection.execute(
+                        "DELETE FROM async_job_logs WHERE seq = ?",
+                        (recent[0]["seq"],),
+                    )
+                elif not recent or recent[0]["event"] != "job.deferred":
+                    self._append_log_row(
+                        connection,
+                        job_id,
+                        datetime.now(UTC).timestamp(),
+                        "info",
+                        "job.deferred",
+                        max(0, expected_attempt - 1),
+                        "Job deferred; waiting for capacity.",
+                    )
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
 
         await self._run(operation)
 
@@ -1226,35 +1748,7 @@ class SQLiteJobStore:
                     (current, cutoff, current),
                 ).fetchall()
             ]
-            expired_queue = connection.execute(
-                """
-                UPDATE async_jobs
-                SET status = 'expired', payload = NULL,
-                    webhook_event_status = CASE
-                        WHEN webhook_payload IS NOT NULL THEN 'failed'
-                        ELSE NULL END,
-                    webhook_attempt_count = 0,
-                    webhook_available_at = CASE
-                        WHEN webhook_payload IS NOT NULL THEN ? ELSE NULL END,
-                    completed_at = ?,
-                    error_code = 'job_queue_expired',
-                    error_message = 'The job expired before a worker could start it.',
-                    error_retryable = 1
-                WHERE status = 'queued' AND queue_expires_at <= ?
-                """,
-                (current, current, current),
-            )
-            connection.execute(
-                """
-                UPDATE async_jobs
-                SET status = 'expired',
-                    error_code = 'async_result_expired',
-                    error_message = 'The async job result is no longer available.',
-                    error_retryable = 0
-                WHERE status = 'succeeded' AND result_expires_at <= ?
-                """,
-                (current,),
-            )
+            expired_queue_count = cls._expire_overdue_jobs(connection, current)
             connection.execute(
                 """
                 DELETE FROM async_jobs
@@ -1268,7 +1762,7 @@ class SQLiteJobStore:
             connection.execute("COMMIT")
             return (
                 list(dict.fromkeys(keys)),
-                bool(expired_queue.rowcount),
+                bool(expired_queue_count),
             )
         except BaseException:
             if connection.in_transaction:
@@ -1375,7 +1869,7 @@ class SQLiteJobStore:
     ) -> JobRecord | None:
         connection.execute("BEGIN IMMEDIATE")
         try:
-            connection.execute(
+            updated = connection.execute(
                 """
                 UPDATE async_jobs
                 SET status = 'expired',
@@ -1390,6 +1884,16 @@ class SQLiteJobStore:
                 "SELECT * FROM async_jobs WHERE id = ?",
                 (job_id,),
             ).fetchone()
+            if updated.rowcount == 1 and row is not None:
+                cls._append_log_row(
+                    connection,
+                    job_id,
+                    _epoch(now),
+                    "warning",
+                    "job.expired",
+                    int(row["attempt_count"]),
+                    "Job expired (async_result_expired): The async job result is no longer available.",
+                )
             connection.execute("COMMIT")
             return cls._from_row(row)
         except BaseException:
