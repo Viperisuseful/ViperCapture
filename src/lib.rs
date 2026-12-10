@@ -15,3 +15,4 @@ pub mod control_plane;
 pub mod session_import;
 pub mod schedules;
 pub mod diagnostics;
+pub mod cli;
