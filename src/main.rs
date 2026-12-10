@@ -1,9 +1,13 @@
 use clap::{Parser, Subcommand};
 use vipercapture::cli::{self, CaptureArgs};
-use vipercapture::server::{serve, ServerConfig};
+use vipercapture::server::{ServerConfig, serve};
 
 #[derive(Parser)]
-#[command(name = "vipercapture", version, about = "Self-hosted browser rendering API")]
+#[command(
+    name = "vipercapture",
+    version,
+    about = "Self-hosted browser rendering API"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -19,8 +23,10 @@ struct Cli {
 enum Command {
     /// Start the HTTP rendering service.
     Serve {
-        #[arg(long, default_value = "127.0.0.1")] host: String,
-        #[arg(long, default_value_t = 8787)] port: u16,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 8787)]
+        port: u16,
     },
     /// Capture a URL, HTML document, or Markdown input to an image or document.
     Capture {
@@ -67,7 +73,9 @@ enum Command {
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).init();
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
     let cli = Cli::parse();
     let result = run(cli).await;
     if let Err(error) = result {
@@ -79,10 +87,13 @@ async fn run(cli: Cli) -> cli::CliResult<()> {
     let server = cli.server.clone();
     let api_key = cli::api_key(cli.api_key.as_deref());
     let key = api_key.as_deref();
-    match cli.command.unwrap_or(Command::Serve { host: "127.0.0.1".into(), port: 8787 }) {
-        Command::Serve { host, port } => {
-            serve(ServerConfig::from_env(host, port)).await.map_err(|e| cli::CliError::new(e.to_string()))
-        }
+    match cli.command.unwrap_or(Command::Serve {
+        host: "127.0.0.1".into(),
+        port: 8787,
+    }) {
+        Command::Serve { host, port } => serve(ServerConfig::from_env(host, port))
+            .await
+            .map_err(|e| cli::CliError::new(e.to_string())),
         Command::Capture { args } => {
             let mut args = *args;
             args.server = server.clone();
@@ -97,9 +108,9 @@ async fn run(cli: Cli) -> cli::CliResult<()> {
         Command::Baselines { command } => cli::cmd_baselines(&server, key, &command).await,
         Command::Preset { command } => cli::cmd_preset(&command).await,
         Command::Admin { command } => cli::cmd_admin(&server, key, &command).await,
-        Command::InstallBrowsers => {
-            playwright_rs::install_browsers(None).await.map_err(|e| cli::CliError::new(e.to_string()))
-        }
+        Command::InstallBrowsers => playwright_rs::install_browsers(None)
+            .await
+            .map_err(|e| cli::CliError::new(e.to_string())),
         Command::Kill => cli::cmd_kill(&server).await,
         Command::Gui => cli::cmd_gui(),
     }

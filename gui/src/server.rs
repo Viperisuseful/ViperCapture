@@ -4,9 +4,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 pub fn health() -> bool {
-    ureq::get("http://127.0.0.1:8787/health")
-        .call()
-        .is_ok()
+    ureq::get("http://127.0.0.1:8787/health").call().is_ok()
 }
 
 /// Start the local server if it is not already running, waiting for readiness.

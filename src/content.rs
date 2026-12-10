@@ -1,8 +1,8 @@
 use crate::error::{RenderError, RenderResult};
 use once_cell::sync::Lazy;
-use pulldown_cmark::{html, Parser};
+use pulldown_cmark::{Parser, html};
 use regex::Regex;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use url::Url;
 
 pub const MARKDOWN_TEMPLATE: &str = r#"<!doctype html>
@@ -47,7 +47,12 @@ __CONTENT__
 
 pub fn markdown_to_html(source: &str) -> RenderResult<String> {
     if source.trim().is_empty() {
-        return Err(RenderError::new("raw_input_empty", "Markdown input is empty.", 422, false));
+        return Err(RenderError::new(
+            "raw_input_empty",
+            "Markdown input is empty.",
+            422,
+            false,
+        ));
     }
     let parser = Parser::new(source);
     let mut body = String::new();
@@ -57,7 +62,12 @@ pub fn markdown_to_html(source: &str) -> RenderResult<String> {
 
 pub fn normalize_html_source(source: &str) -> RenderResult<String> {
     if source.trim().is_empty() {
-        return Err(RenderError::new("raw_input_empty", "HTML input is empty.", 422, false));
+        return Err(RenderError::new(
+            "raw_input_empty",
+            "HTML input is empty.",
+            422,
+            false,
+        ));
     }
     Ok(source.to_owned())
 }
@@ -125,10 +135,14 @@ static CLOSED_ATX: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?m)^(#{3,6}) (.*?)\s
 /// cannot contain their own end tag per the HTML specification, so a lazy
 /// match is correct for script and style; template and noscript are best
 /// effort for well-formed input.
-static SCRIPT_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<script\b[^>]*>.*?</script\s*>").unwrap());
-static STYLE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<style\b[^>]*>.*?</style\s*>").unwrap());
-static TEMPLATE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<template\b[^>]*>.*?</template\s*>").unwrap());
-static NOSCRIPT_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<noscript\b[^>]*>.*?</noscript\s*>").unwrap());
+static SCRIPT_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?is)<script\b[^>]*>.*?</script\s*>").unwrap());
+static STYLE_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?is)<style\b[^>]*>.*?</style\s*>").unwrap());
+static TEMPLATE_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?is)<template\b[^>]*>.*?</template\s*>").unwrap());
+static NOSCRIPT_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?is)<noscript\b[^>]*>.*?</noscript\s*>").unwrap());
 static HEAD_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<head\b[^>]*>.*?</head\s*>").unwrap());
 
 fn visible_html_fragment(source: &str) -> String {
@@ -145,33 +159,49 @@ pub fn html_to_markdown(source: &str) -> String {
     markdown = SETEXT_H1.replace_all(&markdown, "# $1\n").to_string();
     markdown = SETEXT_H2.replace_all(&markdown, "## $1\n").to_string();
     markdown = CLOSED_ATX.replace_all(&markdown, "$1 $2").to_string();
-    while markdown.contains("\n\n\n") { markdown = markdown.replace("\n\n\n", "\n\n"); }
+    while markdown.contains("\n\n\n") {
+        markdown = markdown.replace("\n\n\n", "\n\n");
+    }
     markdown.trim().to_string()
 }
 
-
 pub fn input_document(request: &crate::contract::RenderRequest) -> RenderResult<String> {
     if request.url.is_some() {
-        return Err(RenderError::internal("URL inputs are navigated, not converted to a document"));
+        return Err(RenderError::internal(
+            "URL inputs are navigated, not converted to a document",
+        ));
     }
     let body = if let Some(html_source) = &request.html {
         normalize_html_source(html_source)?
     } else {
         let source = request.markdown.as_deref().unwrap_or_default();
         if source.trim().is_empty() {
-            return Err(RenderError::new("raw_input_empty", "Markdown input is empty.", 422, false));
+            return Err(RenderError::new(
+                "raw_input_empty",
+                "Markdown input is empty.",
+                422,
+                false,
+            ));
         }
         let parser = Parser::new(source);
         let mut body = String::new();
         html::push_html(&mut body, parser);
         body
     };
-    let base = request.base_url.as_ref().map(|url| format!("<base href=\"{}\">", escape_html(url))).unwrap_or_default();
-    Ok(format!("<!doctype html><html><head><meta charset=\"utf-8\">{}</head><body>{}</body></html>", base, body))
+    let base = request
+        .base_url
+        .as_ref()
+        .map(|url| format!("<base href=\"{}\">", escape_html(url)))
+        .unwrap_or_default();
+    Ok(format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\">{}</head><body>{}</body></html>",
+        base, body
+    ))
 }
 
 pub fn extract_article(source: &str, url: Option<&str>) -> RenderResult<(String, String)> {
-    let base = Url::parse(url.unwrap_or("https://vipercapture.local/")).unwrap_or_else(|_| Url::parse("https://vipercapture.local/").unwrap());
+    let base = Url::parse(url.unwrap_or("https://vipercapture.local/"))
+        .unwrap_or_else(|_| Url::parse("https://vipercapture.local/").unwrap());
     let mut cursor = std::io::Cursor::new(source.as_bytes().to_vec());
     let product = readability::extractor::extract(&mut cursor, &base).map_err(|_| RenderError::new(
         "extraction_failed",
@@ -191,32 +221,68 @@ pub fn extract_article(source: &str, url: Option<&str>) -> RenderResult<(String,
 }
 
 pub fn build_article_html(title: &str, content: &str) -> String {
-    format!("<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title></head><body><article>{}</article></body></html>", escape_html(title), content)
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title></head><body><article>{}</article></body></html>",
+        escape_html(title),
+        content
+    )
 }
 
 pub fn escape_html(value: &str) -> String {
-    value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#x27;")
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#x27;")
 }
 
 pub fn inspect_pdf(bytes: &[u8], max_pages: usize) -> RenderResult<usize> {
     if !bytes.starts_with(b"%PDF-") {
-        return Err(RenderError::new("pdf_invalid", "Generated PDF is invalid or corrupted.", 500, false));
+        return Err(RenderError::new(
+            "pdf_invalid",
+            "Generated PDF is invalid or corrupted.",
+            500,
+            false,
+        ));
     }
-    let document = lopdf::Document::load_mem(bytes).map_err(|_| RenderError::new("pdf_invalid", "Generated PDF is invalid or corrupted.", 500, false))?;
+    let document = lopdf::Document::load_mem(bytes).map_err(|_| {
+        RenderError::new(
+            "pdf_invalid",
+            "Generated PDF is invalid or corrupted.",
+            500,
+            false,
+        )
+    })?;
     let count = document.get_pages().len();
     if count == 0 {
-        return Err(RenderError::new("pdf_invalid", "Generated PDF is invalid or corrupted.", 500, false));
+        return Err(RenderError::new(
+            "pdf_invalid",
+            "Generated PDF is invalid or corrupted.",
+            500,
+            false,
+        ));
     }
     if count > max_pages {
-        return Err(RenderError::new("pdf_too_large", "Generated PDF exceeds the 50-page output limit.", 413, false).details(json!({"limit": max_pages, "pages": count})));
+        return Err(RenderError::new(
+            "pdf_too_large",
+            "Generated PDF exceeds the 50-page output limit.",
+            413,
+            false,
+        )
+        .details(json!({"limit": max_pages, "pages": count})));
     }
     Ok(count)
 }
 
 pub fn metadata_with_limits(mut metadata: Value) -> Value {
-    if let Some(meta) = metadata.get_mut("meta").and_then(Value::as_object_mut) && meta.len() > 100 {
+    if let Some(meta) = metadata.get_mut("meta").and_then(Value::as_object_mut)
+        && meta.len() > 100
+    {
         let keys: Vec<String> = meta.keys().skip(100).cloned().collect();
-        for key in keys { meta.remove(&key); }
+        for key in keys {
+            meta.remove(&key);
+        }
     }
     metadata
 }

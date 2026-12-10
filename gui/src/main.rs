@@ -14,8 +14,8 @@ use gpui::component::label::Label;
 use gpui::component::spinner::Spinner;
 use gpui::component::switch::Switch;
 use gpui::component::*;
-use gpui::*;
 use gpui::prelude::*;
+use gpui::*;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -27,7 +27,9 @@ mod server;
 use capture::{CaptureOutcome, CaptureSpec};
 use history::CaptureRecord;
 
-const FORMATS: &[&str] = &["png", "jpeg", "webp", "avif", "pdf", "html", "markdown", "metadata"];
+const FORMATS: &[&str] = &[
+    "png", "jpeg", "webp", "avif", "pdf", "html", "markdown", "metadata",
+];
 const VIEWPORTS: &[(&str, u32, u32)] = &[
     ("HD", 1280, 720),
     ("Full HD", 1920, 1080),
@@ -63,11 +65,15 @@ impl CaptureStudio {
         let url_input = cx.new(|cx| InputState::new(window, cx).placeholder("https://example.com"));
         let captures_dir = history::captures_dir();
         let history = history::load(&captures_dir);
-        let _subscriptions = vec![cx.subscribe_in(&url_input, window, |_this, _, ev: &gpui::component::input::InputEvent, _window, cx| {
-            if matches!(ev, gpui::component::input::InputEvent::PressEnter { .. }) {
-                cx.notify();
-            }
-        })];
+        let _subscriptions = vec![cx.subscribe_in(
+            &url_input,
+            window,
+            |_this, _, ev: &gpui::component::input::InputEvent, _window, cx| {
+                if matches!(ev, gpui::component::input::InputEvent::PressEnter { .. }) {
+                    cx.notify();
+                }
+            },
+        )];
         let mut studio = Self {
             url_input,
             format: "png".to_string(),
@@ -132,7 +138,9 @@ impl CaptureStudio {
             let _ = this.update(cx, |studio, cx| {
                 match result {
                     Ok(outcome) => {
-                        studio.history.insert(0, CaptureRecord::from_outcome(&outcome));
+                        studio
+                            .history
+                            .insert(0, CaptureRecord::from_outcome(&outcome));
                         studio.history.truncate(60);
                         history::persist(&studio.captures_dir, &studio.history);
                         studio.phase = Phase::Done(outcome);
@@ -145,16 +153,34 @@ impl CaptureStudio {
         .detach();
     }
 
-    fn form_row(&mut self, label: &str, control: impl IntoElement, cx: &mut Context<Self>) -> impl IntoElement {
+    fn form_row(
+        &mut self,
+        label: &str,
+        control: impl IntoElement,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let _ = cx;
         h_flex()
             .gap_3()
             .items_center()
-            .child(div().w(px(84.)).flex_shrink_0().child(Label::new(label.to_string()).text_sm().text_color(cx.theme().muted_foreground)))
+            .child(
+                div().w(px(84.)).flex_shrink_0().child(
+                    Label::new(label.to_string())
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground),
+                ),
+            )
             .child(control)
     }
 
-    fn chip(&self, id: &'static str, label: String, active: bool, cx: &mut Context<Self>, on_click: impl Fn(&mut Self, &gpui::ClickEvent, &mut Window, &mut Context<Self>) + 'static) -> Stateful<Div> {
+    fn chip(
+        &self,
+        id: &'static str,
+        label: String,
+        active: bool,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &gpui::ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
         let theme = cx.theme();
         div()
             .id(id)
@@ -163,8 +189,12 @@ impl CaptureStudio {
             .rounded_md()
             .text_sm()
             .cursor_pointer()
-            .when(active, |d| d.bg(theme.primary).text_color(theme.primary_foreground))
-            .when(!active, |d| d.bg(theme.secondary).text_color(theme.secondary_foreground))
+            .when(active, |d| {
+                d.bg(theme.primary).text_color(theme.primary_foreground)
+            })
+            .when(!active, |d| {
+                d.bg(theme.secondary).text_color(theme.secondary_foreground)
+            })
             .child(label)
             .on_click(cx.listener(on_click))
     }
@@ -175,29 +205,49 @@ impl Render for CaptureStudio {
         let theme = cx.theme().clone();
         let rendering = matches!(self.phase, Phase::Rendering);
 
-        let format_chips = h_flex().gap_1p5().flex_wrap().children(
-            FORMATS.iter().map(|f| {
+        let format_chips = h_flex()
+            .gap_1p5()
+            .flex_wrap()
+            .children(FORMATS.iter().map(|f| {
                 let active = self.format == *f;
                 let f = f.to_string();
-                self.chip(Box::leak(format!("fmt-{f}").into_boxed_str()), f.clone(), active, cx, move |this, _, _, cx| {
+                self.chip(
+                    Box::leak(format!("fmt-{f}").into_boxed_str()),
+                    f.clone(),
+                    active,
+                    cx,
+                    move |this, _, _, cx| {
                         this.format = f.clone();
                         cx.notify();
-                    })
-                    .into_any_element()
-            }),
-        );
+                    },
+                )
+                .into_any_element()
+            }));
 
-        let viewport_chips = h_flex().gap_1p5().flex_wrap().children(
-            VIEWPORTS.iter().enumerate().map(|(index, (label, width, height))| {
-                let active = self.viewport_index == index;
-                let text = format!("{label} {width}×{height}");
-                self.chip(Box::leak(format!("vp-{index}").into_boxed_str()), text, active, cx, move |this, _, _, cx| {
-                        this.viewport_index = index;
-                        cx.notify();
-                    })
-                    .into_any_element()
-            }),
-        );
+        let viewport_chips =
+            h_flex()
+                .gap_1p5()
+                .flex_wrap()
+                .children(
+                    VIEWPORTS
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (label, width, height))| {
+                            let active = self.viewport_index == index;
+                            let text = format!("{label} {width}×{height}");
+                            self.chip(
+                                Box::leak(format!("vp-{index}").into_boxed_str()),
+                                text,
+                                active,
+                                cx,
+                                move |this, _, _, cx| {
+                                    this.viewport_index = index;
+                                    cx.notify();
+                                },
+                            )
+                            .into_any_element()
+                        }),
+                );
 
         let status_text = match self.server_online {
             Some(true) => "server online",
@@ -227,7 +277,10 @@ impl Render for CaptureStudio {
                 .child(Label::new(error.clone()).text_color(theme.danger))
                 .into_any_element(),
             Phase::Done(outcome) => {
-                let meta = format!("{} · {:.0} ms · {} bytes", outcome.media_type, outcome.elapsed_ms, outcome.bytes);
+                let meta = format!(
+                    "{} · {:.0} ms · {} bytes",
+                    outcome.media_type, outcome.elapsed_ms, outcome.bytes
+                );
                 let mut column = v_flex().size_full().gap_2();
                 if outcome.media_type.starts_with("image/") {
                     column = column.child(
@@ -237,9 +290,11 @@ impl Render for CaptureStudio {
                             .overflow_hidden()
                             .rounded_lg()
                             .child(
-                                img(ImageSource::Resource(Resource::Path(std::sync::Arc::from(outcome.file.as_path()))))
-                                    .object_fit(ObjectFit::Contain)
-                                    .size_full(),
+                                img(ImageSource::Resource(Resource::Path(std::sync::Arc::from(
+                                    outcome.file.as_path(),
+                                ))))
+                                .object_fit(ObjectFit::Contain)
+                                .size_full(),
                             ),
                     );
                 } else {
@@ -251,39 +306,51 @@ impl Render for CaptureStudio {
                     );
                 }
                 column
-                    .child(Label::new(meta).text_xs().text_color(theme.muted_foreground))
+                    .child(
+                        Label::new(meta)
+                            .text_xs()
+                            .text_color(theme.muted_foreground),
+                    )
                     .into_any_element()
             }
         };
 
-        let history_strip = h_flex().gap_2().overflow_x_hidden().children(
-            self.history.iter().take(8).map(|record| {
-                div()
-                    .id(ElementId::Name(format!("hist-{}", record.id).into()))
-                    .w(px(112.))
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .v_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .h(px(64.))
-                            .w_full()
-                            .rounded_md()
-                            .overflow_hidden()
-                            .bg(theme.secondary)
-                            .when(record.is_image, |d| {
-                                d.child(
-                                    img(ImageSource::Resource(Resource::Path(std::sync::Arc::from(record.file.as_path()))))
+        let history_strip =
+            h_flex()
+                .gap_2()
+                .overflow_x_hidden()
+                .children(self.history.iter().take(8).map(|record| {
+                    div()
+                        .id(ElementId::Name(format!("hist-{}", record.id).into()))
+                        .w(px(112.))
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .h(px(64.))
+                                .w_full()
+                                .rounded_md()
+                                .overflow_hidden()
+                                .bg(theme.secondary)
+                                .when(record.is_image, |d| {
+                                    d.child(
+                                        img(ImageSource::Resource(Resource::Path(
+                                            std::sync::Arc::from(record.file.as_path()),
+                                        )))
                                         .object_fit(ObjectFit::Cover)
                                         .size_full(),
-                                )
-                            }),
-                    )
-                    .child(Label::new(record.label.clone()).text_xs().text_color(theme.muted_foreground))
-                    .on_click(cx.listener(|_this, _, _, _cx| {}))
-            }),
-        );
+                                    )
+                                }),
+                        )
+                        .child(
+                            Label::new(record.label.clone())
+                                .text_xs()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .on_click(cx.listener(|_this, _, _, _cx| {}))
+                }));
 
         let form = v_flex()
             .gap_4()
@@ -332,7 +399,11 @@ impl Render for CaptureStudio {
                     .p_3()
                     .child(preview),
             )
-            .child(Label::new("Recent captures").text_sm().text_color(theme.muted_foreground))
+            .child(
+                Label::new("Recent captures")
+                    .text_sm()
+                    .text_color(theme.muted_foreground),
+            )
             .child(history_strip);
 
         div()
@@ -349,7 +420,11 @@ impl Render for CaptureStudio {
                     .justify_between()
                     .items_center()
                     .child(Label::new("ViperCapture Studio").text_lg())
-                    .child(Label::new(status_text).text_xs().text_color(theme.muted_foreground)),
+                    .child(
+                        Label::new(status_text)
+                            .text_xs()
+                            .text_color(theme.muted_foreground),
+                    ),
             )
             .child(h_flex().flex_1().min_h_0().child(form).child(main))
     }
@@ -363,7 +438,9 @@ fn main() {
             window_bounds: Some(WindowBounds::centered(None, size(px(1120.), px(760.)), cx)),
             ..Default::default()
         };
-        gpui::open_window(window_options, cx, |window, cx| cx.new(|cx| CaptureStudio::new(window, cx)))
-            .detach_and_log_err(cx);
+        gpui::open_window(window_options, cx, |window, cx| {
+            cx.new(|cx| CaptureStudio::new(window, cx))
+        })
+        .detach_and_log_err(cx);
     });
 }

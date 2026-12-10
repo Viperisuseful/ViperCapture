@@ -10,16 +10,19 @@ const CHROME_LOAD_TIMES: &str = include_str!("../assets/stealth/evasions/chrome.
 #[allow(dead_code)]
 const CHROME_RUNTIME: &str = include_str!("../assets/stealth/evasions/chrome.runtime.js");
 const ERROR_PROTOTYPE: &str = include_str!("../assets/stealth/evasions/error.prototype.js");
-const IFRAME_CONTENT_WINDOW: &str = include_str!("../assets/stealth/evasions/iframe.contentWindow.js");
+const IFRAME_CONTENT_WINDOW: &str =
+    include_str!("../assets/stealth/evasions/iframe.contentWindow.js");
 const MEDIA_CODECS: &str = include_str!("../assets/stealth/evasions/media.codecs.js");
 #[allow(dead_code)]
-const NAV_HW_CONCURRENCY: &str = include_str!("../assets/stealth/evasions/navigator.hardwareConcurrency.js");
+const NAV_HW_CONCURRENCY: &str =
+    include_str!("../assets/stealth/evasions/navigator.hardwareConcurrency.js");
 const NAV_LANGUAGES: &str = include_str!("../assets/stealth/evasions/navigator.languages.js");
 const NAV_PERMISSIONS: &str = include_str!("../assets/stealth/evasions/navigator.permissions.js");
 const NAV_PLATFORM: &str = include_str!("../assets/stealth/evasions/navigator.platform.js");
 const NAV_PLUGINS: &str = include_str!("../assets/stealth/evasions/navigator.plugins.js");
 const NAV_USER_AGENT: &str = include_str!("../assets/stealth/evasions/navigator.userAgent.js");
-const NAV_USER_AGENT_DATA: &str = include_str!("../assets/stealth/evasions/navigator.userAgentData.js");
+const NAV_USER_AGENT_DATA: &str =
+    include_str!("../assets/stealth/evasions/navigator.userAgentData.js");
 const NAV_VENDOR: &str = include_str!("../assets/stealth/evasions/navigator.vendor.js");
 const NAV_WEBDRIVER: &str = include_str!("../assets/stealth/evasions/navigator.webdriver.js");
 
@@ -44,7 +47,10 @@ pub fn stealth_script(config: &StealthConfig) -> String {
         "script_logging": false,
     });
     let mut body = String::new();
-    body.push_str(&format!("const opts = {};\n", serde_json::to_string(&options).unwrap_or_default()));
+    body.push_str(&format!(
+        "const opts = {};\n",
+        serde_json::to_string(&options).unwrap_or_default()
+    ));
     body.push_str(UTILS);
     body.push('\n');
     body.push_str(MAGIC_ARRAYS);
@@ -52,9 +58,21 @@ pub fn stealth_script(config: &StealthConfig) -> String {
     // Matches playwright-stealth 2.x exactly: chrome_runtime, sec_ch_ua,
     // webgl_vendor and the dead hardwareConcurrency evasion are not emitted.
     for script in [
-        CHROME_APP, CHROME_CSI, CHROME_HAIRLINE, CHROME_LOAD_TIMES,
-        IFRAME_CONTENT_WINDOW, MEDIA_CODECS, NAV_LANGUAGES, NAV_PERMISSIONS, NAV_PLATFORM,
-        NAV_PLUGINS, NAV_USER_AGENT, NAV_USER_AGENT_DATA, NAV_VENDOR, NAV_WEBDRIVER, ERROR_PROTOTYPE,
+        CHROME_APP,
+        CHROME_CSI,
+        CHROME_HAIRLINE,
+        CHROME_LOAD_TIMES,
+        IFRAME_CONTENT_WINDOW,
+        MEDIA_CODECS,
+        NAV_LANGUAGES,
+        NAV_PERMISSIONS,
+        NAV_PLATFORM,
+        NAV_PLUGINS,
+        NAV_USER_AGENT,
+        NAV_USER_AGENT_DATA,
+        NAV_VENDOR,
+        NAV_WEBDRIVER,
+        ERROR_PROTOTYPE,
     ] {
         body.push_str(script);
         body.push('\n');
@@ -63,7 +81,11 @@ pub fn stealth_script(config: &StealthConfig) -> String {
 }
 
 /// Derive per-request stealth overrides the same way the Python service does.
-pub fn stealth_config(locale: Option<&str>, user_agent: Option<&str>, device: &crate::contract::DevicePreset) -> StealthConfig {
+pub fn stealth_config(
+    locale: Option<&str>,
+    user_agent: Option<&str>,
+    device: &crate::contract::DevicePreset,
+) -> StealthConfig {
     let locale = locale.unwrap_or("en-US");
     let base = locale.split('-').next().unwrap_or(locale).to_string();
     let ua_lower = user_agent.unwrap_or("").to_lowercase();

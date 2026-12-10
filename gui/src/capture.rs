@@ -37,7 +37,9 @@ pub fn render(spec: &CaptureSpec, dir: &Path) -> Result<CaptureOutcome, String> 
         .header("content-type", "application/json")
         .send_json(&payload)
         .map_err(|e| match e {
-            ureq::Error::StatusCode(code) => format!("The server rejected the capture with HTTP {code}."),
+            ureq::Error::StatusCode(code) => {
+                format!("The server rejected the capture with HTTP {code}.")
+            }
             _ => "The ViperCapture server is unreachable.".to_string(),
         })?;
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -63,7 +65,8 @@ pub fn render(spec: &CaptureSpec, dir: &Path) -> Result<CaptureOutcome, String> 
         "metadata" => "json",
         other => other,
     };
-    std::fs::create_dir_all(dir).map_err(|e| format!("The capture directory could not be created: {e}"))?;
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("The capture directory could not be created: {e}"))?;
     let timestamp = chrono_timestamp();
     let file = dir.join(format!("capture-{timestamp}.{extension}"));
     std::fs::write(&file, &body).map_err(|e| format!("The capture could not be saved: {e}"))?;

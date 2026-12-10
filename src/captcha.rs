@@ -9,7 +9,7 @@
 use crate::contract::{CaptchaAction, RenderRequest};
 use crate::error::{RenderError, RenderResult};
 use playwright_rs::protocol::Page;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub const DETECT_CHALLENGE_SCRIPT: &str = r##"({ status }) => {
     const visible = (element) => {
@@ -155,11 +155,20 @@ pub const DETECT_CHALLENGE_SCRIPT: &str = r##"({ status }) => {
         ...(sitekey ? {sitekey} : {})};
 }"##;
 
-pub async fn detect_challenge(page: &Page, navigation_status: Option<u16>) -> RenderResult<Option<Value>> {
+pub async fn detect_challenge(
+    page: &Page,
+    navigation_status: Option<u16>,
+) -> RenderResult<Option<Value>> {
     let arg = json!({"status": navigation_status});
-    let result: Value = page.evaluate(DETECT_CHALLENGE_SCRIPT, Some(&arg)).await
+    let result: Value = page
+        .evaluate(DETECT_CHALLENGE_SCRIPT, Some(&arg))
+        .await
         .map_err(|e| RenderError::internal(format!("challenge detection failed: {e}")))?;
-    if result.is_null() { Ok(None) } else { Ok(Some(result)) }
+    if result.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(result))
+    }
 }
 
 fn provider_label(provider: &str) -> String {
@@ -180,50 +189,94 @@ fn provider_label(provider: &str) -> String {
     }
 }
 
-pub async fn handle_challenge(page: &Page, request: &RenderRequest, navigation_status: Option<u16>, handler_command: Option<&str>) -> RenderResult<()> {
-    let Some(challenge) = detect_challenge(page, navigation_status).await? else { return Ok(()) };
-    if challenge.get("kind").and_then(Value::as_str) == Some("embedded_widget") { return Ok(()); }
+pub async fn handle_challenge(
+    page: &Page,
+    request: &RenderRequest,
+    navigation_status: Option<u16>,
+    handler_command: Option<&str>,
+) -> RenderResult<()> {
+    let Some(challenge) = detect_challenge(page, navigation_status).await? else {
+        return Ok(());
+    };
+    if challenge.get("kind").and_then(Value::as_str) == Some("embedded_widget") {
+        return Ok(());
+    }
     let action = &request.captcha.action;
-    if *action == CaptchaAction::Capture || request.proceed_on_captcha { return Ok(()); }
+    if *action == CaptchaAction::Capture || request.proceed_on_captcha {
+        return Ok(());
+    }
     if *action == CaptchaAction::External {
         let Some(command) = handler_command else {
-            return Err(RenderError::new("captcha_handler_unavailable", "No external CAPTCHA handler is configured.", 503, false).details(challenge));
+            return Err(RenderError::new(
+                "captcha_handler_unavailable",
+                "No external CAPTCHA handler is configured.",
+                503,
+                false,
+            )
+            .details(challenge));
         };
         let timeout = std::time::Duration::from_millis(request.captcha.timeout_ms as u64);
         let payload = serde_json::to_vec(&challenge).unwrap_or_default();
         let command = command.to_string();
-        let outcome = tokio::time::timeout(timeout, tokio::task::spawn_blocking(move || {
-            let mut parts = command.split_whitespace();
-            let program = parts.next().unwrap_or("");
-            let mut child = match std::process::Command::new(program)
-                .args(parts)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-            {
-                Ok(child) => child,
-                Err(_) => return Some(false),
-            };
-            if let Some(mut stdin) = child.stdin.take() {
-                use std::io::Write;
-                let _ = stdin.write_all(&payload);
-            }
-            child.wait().map(|status| status.success()).ok()
-        }))
+        let outcome = tokio::time::timeout(
+            timeout,
+            tokio::task::spawn_blocking(move || {
+                let mut parts = command.split_whitespace();
+                let program = parts.next().unwrap_or("");
+                let mut child = match std::process::Command::new(program)
+                    .args(parts)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    Ok(child) => child,
+                    Err(_) => return Some(false),
+                };
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write;
+                    let _ = stdin.write_all(&payload);
+                }
+                child.wait().map(|status| status.success()).ok()
+            }),
+        )
         .await;
         let cleared = matches!(outcome, Ok(Ok(Some(true))));
         if outcome.is_err() {
-            return Err(RenderError::new("captcha_handler_timeout", "The configured CAPTCHA handler timed out.", 504, true).details(challenge));
+            return Err(RenderError::new(
+                "captcha_handler_timeout",
+                "The configured CAPTCHA handler timed out.",
+                504,
+                true,
+            )
+            .details(challenge));
         }
         if cleared {
             let remaining = detect_challenge(page, None).await?;
-            if remaining.as_ref().is_none_or(|c| c.get("kind").and_then(Value::as_str) == Some("embedded_widget")) {
+            if remaining
+                .as_ref()
+                .is_none_or(|c| c.get("kind").and_then(Value::as_str) == Some("embedded_widget"))
+            {
                 return Ok(());
             }
         }
-        return Err(RenderError::new("captcha_handler_failed", "The configured CAPTCHA handler did not clear the challenge.", 409, false).details(challenge));
+        return Err(RenderError::new(
+            "captcha_handler_failed",
+            "The configured CAPTCHA handler did not clear the challenge.",
+            409,
+            false,
+        )
+        .details(challenge));
     }
-    let provider = challenge.get("provider").and_then(Value::as_str).unwrap_or("unknown");
-    Err(RenderError::new("captcha_detected", format!("{} challenge blocked the page.", provider_label(provider)), 409, false).details(challenge))
+    let provider = challenge
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    Err(RenderError::new(
+        "captcha_detected",
+        format!("{} challenge blocked the page.", provider_label(provider)),
+        409,
+        false,
+    )
+    .details(challenge))
 }
