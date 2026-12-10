@@ -55,6 +55,11 @@ RUN apt-get update \
 
 COPY --from=build --chown=vipercapture:vipercapture /build/target/release/vipercapture /usr/local/bin/vipercapture
 
+# playwright-rs assembles its driver (node runtime plus the playwright
+# package) into the building user's cache at compile time. Carry it into the
+# service user's cache so the runtime image can launch and install browsers.
+COPY --from=build --chown=vipercapture:vipercapture /root/.cache/playwright-rust /home/vipercapture/.cache/playwright-rust
+
 USER vipercapture
 # Browser installation also seeds the embedded playwright driver cache in the
 # service user's home directory, so first render needs no downloads.
