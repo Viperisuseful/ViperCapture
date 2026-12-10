@@ -522,7 +522,7 @@ impl AsyncJobService {
         Ok(Some((body,job.media_type.clone().unwrap_or_else(||"application/octet-stream".into()),job.filename.clone().unwrap_or_else(||"vipercapture.bin".into()))))
     }
 
-    pub async fn deliver_webhooks(&self, webhook_secret:&str, public_url:&str){
+    pub async fn deliver_webhooks(&self, webhook_secret:&str, public_url:&str, allow_private:bool){
         if webhook_secret.len()<32{return;}
         loop{
             let jobs={
@@ -533,11 +533,11 @@ impl AsyncJobService {
                 match rows{Ok(rows)=>rows.flatten().collect::<Vec<_>>(),Err(_)=>Vec::new()}
             };
             if jobs.is_empty(){let _=tokio::time::timeout(std::time::Duration::from_secs_f64(self.inner.settings.poll_seconds),self.inner.notify.notified()).await;continue;}
-            for job in jobs{self.deliver_webhook(&job,webhook_secret,public_url).await;}
+            for job in jobs{self.deliver_webhook(&job,webhook_secret,public_url,allow_private).await;}
         }
     }
 
-    async fn deliver_webhook(&self,job:&JobRecord,secret:&str,public_url:&str){
+    async fn deliver_webhook(&self,job:&JobRecord,secret:&str,public_url:&str,allow_private:bool){
         let Some(url)=self.inner.cipher.decrypt_webhook(job) else{return};
         let mut document=public_job_document(job);
         if !public_url.is_empty(){
@@ -553,10 +553,9 @@ impl AsyncJobService {
         let timestamp=chrono::Utc::now().timestamp().to_string();
         let mut mac=<HmacSha256 as Mac>::new_from_slice(secret.as_bytes()).expect("hmac accepts arbitrary keys");mac.update(timestamp.as_bytes());mac.update(b".");mac.update(&body);
         let signature=hex::encode(mac.finalize().into_bytes());
-        let client=reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().unwrap_or_else(|_|reqwest::Client::new());
-        let response=client.post(&url).body(body).header("Content-Type","application/json").header("User-Agent","ViperCapture-Webhook/1.0").header("X-ViperCapture-Webhook-Timestamp",timestamp).header("X-ViperCapture-Webhook-Signature",format!("v1={signature}")).header("X-ViperCapture-Webhook-Id",&job.id).send().await;
+        let response=post_webhook_pinned(&url,body,timestamp,signature,&job.id,allow_private).await;
         let success=response.as_ref().is_ok_and(|r|r.status().is_success());
-        let nonretry=response.as_ref().is_ok_and(|r|r.status().is_client_error() && r.status().as_u16()!=429);
+        let nonretry=matches!(response,Err(WebhookPostError::Validation))||response.as_ref().is_ok_and(|r|r.status().is_client_error() && r.status().as_u16()!=429);
         if success{
             let db=self.inner.db.lock().await;db.execute("UPDATE jobs SET webhook_payload=NULL,webhook_event_status=NULL WHERE id=?1",params![job.id]).ok();drop(db);
             self.record_log(&job.id,"info","webhook.delivered","Webhook delivered.",job.attempt_count).await;
@@ -570,6 +569,47 @@ impl AsyncJobService {
             self.record_log(&job.id,"warning","webhook.retry",&format!("Webhook delivery failed (attempt {}); retrying.",job.webhook_attempt_count+1),job.attempt_count).await;
         }
     }
+}
+
+/// POST a webhook payload with DNS pinned to the addresses validated at
+/// delivery time, so a rebind between validation and connect cannot redirect
+/// the payload to a private host. Redirects are never followed: a 3xx is a
+/// delivery failure, matching the Python dispatcher.
+enum WebhookPostError{ Validation, Network(reqwest::Error) }
+
+async fn post_webhook_pinned(url:&str,body:Vec<u8>,timestamp:String,signature:String,job_id:&str,allow_private:bool)->Result<reqwest::Response,WebhookPostError>{
+    let parsed=match url::Url::parse(url){Ok(v)=>v,Err(_)=>return Err(WebhookPostError::Validation)};
+    let scheme=parsed.scheme().to_string();
+    if !matches!(scheme.as_str(),"http"|"https")||parsed.host_str().is_none(){
+        return Err(WebhookPostError::Validation);
+    }
+    let host=parsed.host_str().unwrap_or_default().trim_end_matches('.').to_string();
+    let port=parsed.port_or_known_default().unwrap_or(80);
+    let resolved=tokio::net::lookup_host((host.as_str(),port)).await;
+    let addrs:Vec<std::net::SocketAddr>=match resolved{Ok(iter)=>iter.collect(),Err(_)=>Vec::new()};
+    let public=|ip:std::net::IpAddr|->bool{
+        match ip{
+            std::net::IpAddr::V4(v)=>{let o=v.octets();!(o[0]==0||o[0]==10||o[0]==127||(o[0]==169&&o[1]==254)||(o[0]==172&&(16..=31).contains(&o[1]))||(o[0]==192&&o[1]==168)||o[0]>=224||(o[0]==100&&(64..=127).contains(&o[1]))||(o[0]==192&&o[1]==0)||(o[0]==198&&(18..=19).contains(&o[1]))||(o[0]==198&&o[1]==51&&o[2]==100)||(o[0]==203&&o[1]==0&&o[2]==113))}
+            std::net::IpAddr::V6(v)=>{let seg=v.segments();!(v.is_unspecified()||v.is_loopback()||v.is_multicast()||(seg[0]&0xff00)==0xfe00||(seg[0]&0xffc0)==0xfe80||seg[0]==0x2001&&seg[1]==0x0db8)}
+        }
+    };
+    if addrs.is_empty()||(!allow_private&&!addrs.iter().all(|addr|public(addr.ip()))){
+        return Err(WebhookPostError::Validation);
+    }
+    let client=reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(&host,&addrs)
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|_|reqwest::Client::new());
+    client.post(url).body(body)
+        .header("Content-Type","application/json")
+        .header("User-Agent","ViperCapture-Webhook/1.0")
+        .header("X-ViperCapture-Webhook-Timestamp",timestamp)
+        .header("X-ViperCapture-Webhook-Signature",format!("v1={signature}"))
+        .header("X-ViperCapture-Webhook-Id",job_id)
+        .send().await.map_err(WebhookPostError::Network)
 }
 
 pub fn public_job_document(job:&JobRecord)->Value{

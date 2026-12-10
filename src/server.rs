@@ -264,7 +264,8 @@ pub async fn create_state(config: ServerConfig) -> Result<AppState, Box<dyn std:
             let webhook_service = service.clone();
             let secret = state.config.webhook_secret.clone();
             let public_url = state.config.public_url.clone();
-            tokio::spawn(async move { webhook_service.deliver_webhooks(&secret,&public_url).await; });
+            let allow_private = state.config.allow_private_webhooks;
+            tokio::spawn(async move { webhook_service.deliver_webhooks(&secret,&public_url,allow_private).await; });
         }
         if state.config.schedules_enabled {
             let schedule_path=service.data_dir().join("schedules.sqlite3");
