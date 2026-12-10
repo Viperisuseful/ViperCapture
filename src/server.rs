@@ -218,6 +218,7 @@ pub async fn create_state(config: ServerConfig) -> Result<AppState, Box<dyn std:
             allow_scripts: config.allow_scripts,
             allow_proxies: Some(config.allow_custom_proxies),
             hardware_video: config.gpu_mode != "off",
+            captcha_handler_command: std::env::var("VIPERCAPTURE_CAPTCHA_HANDLER_COMMAND").ok().filter(|v| !v.is_empty()),
         })),
         playwright: Arc::new(playwright),
         browsers: Arc::new(RwLock::new(HashMap::new())),
@@ -229,28 +230,55 @@ pub async fn create_state(config: ServerConfig) -> Result<AppState, Box<dyn std:
         metrics: Metrics::default(),
         config: Arc::new(config),
     };
-    // Warm all engines exactly like the Python service. Chromium receives the
-    // configured pool; Firefox and WebKit are lightweight single-browser pools.
-    for engine in [BrowserEngine::Chromium, BrowserEngine::Firefox, BrowserEngine::Webkit] {
-        let target = if engine == BrowserEngine::Chromium { state.config.browser_pool_size } else { 1 };
-        let mut successes = Vec::new();
-        let mut last_error = None;
-        for _ in 0..target {
-            match tokio::time::timeout(Duration::from_secs(20), launch_browser(state.playwright.as_ref(), &state.config, engine)).await {
-                Ok(Ok(browser)) => successes.push(browser),
-                Ok(Err(error)) => last_error = Some(error.to_string()),
-                Err(_) => last_error = Some("browser launch timed out".into()),
+    // Warm every engine in the background exactly like the Python service:
+    // the HTTP listener binds immediately, /ready reports 503 until the first
+    // Chromium connects, and the pool grows to its target size asynchronously.
+    {
+        let warming = state.clone();
+        tokio::spawn(async move {
+            let mut tasks = Vec::new();
+            for engine in [BrowserEngine::Chromium, BrowserEngine::Firefox, BrowserEngine::Webkit] {
+                let target = if engine == BrowserEngine::Chromium { warming.config.browser_pool_size } else { 1 };
+                for _ in 0..target {
+                    let warming = warming.clone();
+                    tasks.push(tokio::spawn(async move {
+                        let outcome = match tokio::time::timeout(Duration::from_secs(20), launch_browser(warming.playwright.as_ref(), &warming.config, engine)).await {
+                            Ok(Ok(browser)) => {
+                                warming.browsers.write().await.entry(engine).or_default().push(browser);
+                                None
+                            }
+                            Ok(Err(error)) => Some(format!("{} browser unavailable: {}", engine.as_str(), error)),
+                            Err(_) => Some(format!("{} browser unavailable: browser launch timed out", engine.as_str())),
+                        };
+                        (engine, outcome)
+                    }));
+                }
             }
-        }
-        if successes.is_empty() {
-            *state.startup_error.write().await = Some(format!("{} browser unavailable: {}", engine.as_str(), last_error.unwrap_or_else(|| "unknown".into())));
-        }
-        state.browsers.write().await.insert(engine, successes);
-    }
-    if state.config.gpu_mode != "off" {
-        if let Some(browser) = state.browsers.read().await.get(&BrowserEngine::Chromium).and_then(|v| v.first()) {
-            state.gpu_hardware_active.store(hardware_gpu_active(browser).await, Ordering::SeqCst);
-        }
+            let mut chromium_ok = false;
+            let mut first_error = None;
+            for task in tasks {
+                if let Ok((engine, outcome)) = task.await {
+                    match outcome {
+                        None => { if engine == BrowserEngine::Chromium { chromium_ok = true; } }
+                        Some(error) => {
+                            if error.starts_with("chromium") { first_error.get_or_insert(error); }
+                            else if first_error.is_none() { first_error = Some(error); }
+                        }
+                    }
+                }
+            }
+            if !chromium_ok {
+                if let Some(error) = first_error {
+                    *warming.startup_error.write().await = Some(error);
+                }
+            }
+            if chromium_ok && warming.config.gpu_mode != "off" {
+                let browser = warming.browsers.read().await.get(&BrowserEngine::Chromium).and_then(|v| v.first().cloned());
+                if let Some(browser) = browser {
+                    warming.gpu_hardware_active.store(hardware_gpu_active(&browser).await, Ordering::SeqCst);
+                }
+            }
+        });
     }
     if state.config.async_jobs_enabled {
         let settings = JobSettings::from_env(state.config.async_workers, true);

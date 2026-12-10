@@ -127,6 +127,8 @@ pub struct EngineOptions {
     pub allow_scripts: bool,
     pub allow_proxies: Option<bool>,
     pub hardware_video: bool,
+    /// External CAPTCHA solver command from VIPERCAPTURE_CAPTCHA_HANDLER_COMMAND.
+    pub captcha_handler_command: Option<String>,
 }
 
 pub struct RenderEngine {
@@ -926,6 +928,7 @@ impl RenderEngine {
         if let Some(script) = visual_cleanup_script(&request.cleanup) { page.evaluate_expression(&script).await.map_err(map_pw)?; }
         self.run_actions(&page, &request, limits).await?;
         if let Some(script) = visual_cleanup_script(&request.cleanup) { page.evaluate_expression(&script).await.map_err(map_pw)?; }
+        crate::captcha::handle_challenge(&page, &request, navigation_status, self.options.captcha_handler_command.as_deref()).await?;
         let uses_cdp_capture = request.engine == BrowserEngine::Chromium && matches!(request.output, OutputFormat::Png | OutputFormat::Jpeg | OutputFormat::Webp | OutputFormat::Avif);
         let cdp_session = if uses_cdp_capture {
             page.evaluate_expression(CDP_CAPTURE_PREPARE_SCRIPT).await.ok();
@@ -935,6 +938,7 @@ impl RenderEngine {
         if request.full_page {
             load_lazy_content(&page, request.viewport.height, request.lazy_load).await?;
             if let Some(script) = visual_cleanup_script(&request.cleanup) { page.evaluate_expression(&script).await.map_err(map_pw)?; }
+            crate::captcha::handle_challenge(&page, &request, navigation_status, self.options.captcha_handler_command.as_deref()).await?;
             if request.wait_for.images { wait_for_images(&page, request.wait_for.timeout_ms.min(limits.wait_timeout_ms)).await?; }
         }
         if request.deterministic.enabled && request.deterministic.wait_for_fonts {
@@ -1247,31 +1251,79 @@ impl RenderEngine {
     }
 
     async fn render_video(&self, page: &Page, _context: &BrowserContext, request: &RenderRequest, limits: &RenderLimits, navigation_status: Option<u16>, blocked_subresources: usize) -> RenderResult<RenderArtifact> {
+        use crate::video as video_pipeline;
         let options = request.video.clone().unwrap_or_default();
-        if request.full_page {
-            return Err(RenderError::new("video_unavailable", "Full-page scrolling video is not yet available in this build.", 503, false));
-        }
-        if options.scroll {
-            let mut elapsed = 0u32;
-            while elapsed < options.duration_ms {
-                let arg = json!(options.scroll_step);
-                let _: Value = page.evaluate("step => window.scrollBy({top: step, left: 0, behavior: 'smooth'})", Some(&arg)).await.map_err(map_pw)?;
-                let delay = options.scroll_delay_ms.min(options.duration_ms - elapsed);
-                tokio::time::sleep(Duration::from_millis(delay as u64)).await;
-                elapsed += delay;
-            }
+        let video_dir = std::env::temp_dir().join(format!("vipercapture-video-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&video_dir).await.map_err(|e| RenderError::internal(format!("video workspace could not be created: {e}")))?;
+        let format = match request.output {
+            OutputFormat::Webm => video_pipeline::VideoFormat::Webm,
+            OutputFormat::Mp4 => video_pipeline::VideoFormat::Mp4,
+            OutputFormat::Gif => video_pipeline::VideoFormat::Gif,
+            _ => return Err(RenderError::internal("render_video called for a non-video output")),
+        };
+        let hardware = self.options.hardware_video;
+        let final_url = page.url();
+        let (final_path, actual_duration_ms) = if request.full_page {
+            // Synthetic scrolling video: one tall full-page capture animated by FFmpeg.
+            let source_path = video_dir.join("full-page.png");
+            let bytes = page.screenshot(Some(ScreenshotOptions::builder()
+                .screenshot_type(ScreenshotType::Png)
+                .full_page(true)
+                .omit_background(true)
+                .animations(protocol::Animations::Disabled)
+                .build())).await.map_err(map_pw)?;
+            tokio::fs::write(&source_path, &bytes).await.map_err(|e| RenderError::internal(e.to_string()))?;
+            let final_path = video_dir.join(format!("final.{}", request.output.as_str()));
+            video_pipeline::encode_scrolling_media(
+                &source_path, &final_path, format,
+                request.viewport.width, request.viewport.height,
+                options.duration_ms, options.fps, options.bitrate_mbps,
+                options.transparent_background, hardware,
+            ).await?;
+            page.close().await.ok();
+            (final_path, options.duration_ms as i64)
         } else {
-            tokio::time::sleep(Duration::from_millis(options.duration_ms as u64)).await;
+            if options.scroll {
+                let mut elapsed = 0u32;
+                while elapsed < options.duration_ms {
+                    let arg = json!(options.scroll_step);
+                    let _: Value = page.evaluate("step => window.scrollBy({top: step, left: 0, behavior: 'smooth'})", Some(&arg)).await.map_err(map_pw)?;
+                    let delay = options.scroll_delay_ms.min(options.duration_ms - elapsed);
+                    tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+                    elapsed += delay;
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(options.duration_ms as u64)).await;
+            }
+            let video = page.video().ok_or_else(|| RenderError::new("video_unavailable", "Chromium video recording is unavailable.", 500, true))?;
+            page.close().await.ok();
+            let path = video.path().await.map_err(map_pw)?;
+            let trimmed_path = video_dir.join("trimmed.webm");
+            let intermediate_bitrate = if request.output == OutputFormat::Mp4 { 40 } else { options.bitrate_mbps };
+            let actual = video_pipeline::trim_webm(std::path::Path::new(&path), &trimmed_path, options.duration_ms, options.fps, intermediate_bitrate, hardware).await?;
+            let final_path = if request.output == OutputFormat::Webm {
+                trimmed_path
+            } else {
+                let converted = video_dir.join(format!("final.{}", request.output.as_str()));
+                video_pipeline::transcode_video(&trimmed_path, &converted, format, options.fps, options.bitrate_mbps, hardware).await?;
+                converted
+            };
+            (final_path, actual)
+        };
+        let size = tokio::fs::metadata(&final_path).await.map(|m| m.len()).unwrap_or(0);
+        if size == 0 {
+            let _ = tokio::fs::remove_dir_all(&video_dir).await;
+            return Err(RenderError::new("empty_output", "The renderer produced an empty video.", 502, true));
         }
-        let video = page.video().ok_or_else(|| RenderError::new("video_unavailable", "Chromium video recording is unavailable.", 500, true))?;
-        page.close().await.ok();
-        let path = video.path().await.map_err(map_pw)?;
-        let body = tokio::fs::read(&path).await.map_err(|e| RenderError::internal(e.to_string()))?;
-        if body.is_empty() { return Err(RenderError::new("empty_output", "The renderer produced an empty video.", 502, true)); }
-        image_utils::enforce_bytes(body.len(), limits.output_bytes)?;
+        if size as usize > limits.output_bytes {
+            let _ = tokio::fs::remove_dir_all(&video_dir).await;
+            return Err(RenderError::new("output_too_large", "The rendered video exceeds the output limit.", 413, false));
+        }
+        let body = tokio::fs::read(&final_path).await.map_err(|e| RenderError::internal(e.to_string()))?;
+        let _ = tokio::fs::remove_dir_all(&video_dir).await;
         Ok(RenderArtifact::new(body, image_utils::content_type(request.output), format!("vipercapture.{}", extension(request.output))).with_metadata(json!({
-            "width":request.viewport.width,"height":request.viewport.height,"duration_ms":options.duration_ms,
-            "navigation_status":navigation_status,"final_url":page.url(),"blocked_subresources":blocked_subresources,"output_count":1
+            "width":request.viewport.width,"height":request.viewport.height,"duration_ms":actual_duration_ms,
+            "navigation_status":navigation_status,"final_url":final_url,"blocked_subresources":blocked_subresources,"output_count":1
         })))
     }
 }
