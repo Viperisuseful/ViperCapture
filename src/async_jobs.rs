@@ -185,9 +185,15 @@ impl PayloadCipher {
 pub struct AsyncJobService {
     inner: Arc<AsyncJobInner>,
 }
+pub enum ArtifactBackend {
+    Local,
+    S3(std::sync::Arc<crate::s3::S3ArtifactStore>),
+}
+
 pub struct AsyncJobInner {
     pub settings: JobSettings,
     pub cipher: PayloadCipher,
+    pub artifacts: ArtifactBackend,
     db: Mutex<Connection>,
     notify: Notify,
 }
@@ -269,7 +275,16 @@ impl AsyncJobService {
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _=std::fs::set_permissions(settings.data_dir.join("artifacts"),std::fs::Permissions::from_mode(0o700)); }
         let cipher=PayloadCipher::for_data_dir(&settings.data_dir)?;
         let connection=open_database(&settings.data_dir.join("jobs.sqlite3"))?;
-        let service=Self{inner:Arc::new(AsyncJobInner{settings,cipher,db:Mutex::new(connection),notify:Notify::new()})};
+        let artifacts=if std::env::var("VIPERCAPTURE_S3_BUCKET").is_ok() {
+            let config=crate::s3::S3Config::from_environment()?;
+            let ttl=settings.result_ttl.num_seconds();
+            let store=std::sync::Arc::new(crate::s3::S3ArtifactStore::new(config,ttl));
+            store.start().await.map_err(|e|RenderError::new("artifact_store_unavailable",&e.message,503,false))?;
+            ArtifactBackend::S3(store)
+        } else {
+            ArtifactBackend::Local
+        };
+        let service=Self{inner:Arc::new(AsyncJobInner{settings,cipher,artifacts,db:Mutex::new(connection),notify:Notify::new()})};
         service.requeue_running().await?;
         service.maintain().await;
         Ok(service)
@@ -422,7 +437,13 @@ impl AsyncJobService {
             db.execute("DELETE FROM jobs WHERE status IN ('failed','cancelled','expired') AND completed_at IS NOT NULL AND completed_at<=?1",params![time_text(now()-self.inner.settings.metadata_ttl)]).ok();
             keys
         };
-        for key in artifact_keys{let _=std::fs::remove_file(self.artifact_path(&key));}
+        match &self.inner.artifacts {
+            ArtifactBackend::Local=>{for key in artifact_keys{let _=std::fs::remove_file(self.artifact_path(&key));}}
+            ArtifactBackend::S3(store)=>{
+                for key in artifact_keys{let _=store.delete(&key).await;}
+                let _=store.maintain().await;
+            }
+        }
     }
 
     fn artifact_path(&self,key:&str)->PathBuf{self.inner.settings.data_dir.join("artifacts").join(format!("{key}.bin"))}
@@ -457,12 +478,23 @@ impl AsyncJobService {
         self.record_log(&job.id,"info","render.started",&format!("Rendering {} with {}.",payload.output.as_str(),payload.engine.as_str()),job.attempt_count).await;
         match renderer(payload,job.clone()).await {
             Ok((artifact,render_ms))=>{
-                let key=Uuid::new_v4().to_string();
-                let encrypted=self.inner.cipher.encrypt_artifact(&job.id,&artifact.body);
-                if let Err(error)=std::fs::write(self.artifact_path(&key),encrypted){
-                    self.fail(&job,&RenderError::internal(format!("async artifact could not be stored: {error}"))).await;return;
-                }
-                #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _=std::fs::set_permissions(self.artifact_path(&key),std::fs::Permissions::from_mode(0o600)); }
+                let key=match &self.inner.artifacts {
+                    ArtifactBackend::Local=>{
+                        let key=Uuid::new_v4().to_string();
+                        let encrypted=self.inner.cipher.encrypt_artifact(&job.id,&artifact.body);
+                        if let Err(error)=std::fs::write(self.artifact_path(&key),encrypted){
+                            self.fail(&job,&RenderError::internal(format!("async artifact could not be stored: {error}"))).await;return;
+                        }
+                        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _=std::fs::set_permissions(self.artifact_path(&key),std::fs::Permissions::from_mode(0o600)); }
+                        key
+                    }
+                    ArtifactBackend::S3(store)=>{
+                        match store.put(&job.id,&artifact.body,&artifact.media_type,&artifact.filename).await {
+                            Ok(stored)=>stored.key,
+                            Err(error)=>{self.fail(&job,&error).await;return;}
+                        }
+                    }
+                };
                 let completed=now();
                 let queue_ms=job.started_at.map(|started|(started-job.created_at).num_milliseconds().max(0)).unwrap_or(0);
                 let result_expires=completed+self.inner.settings.result_ttl;
@@ -517,9 +549,17 @@ impl AsyncJobService {
         if job.result_expires_at.is_some_and(|expires|expires<=now()){
             self.maintain().await;return Ok(None);
         }
-        let encrypted=match std::fs::read(self.artifact_path(key)){Ok(bytes)=>bytes,Err(_)=>return Ok(None)};
-        let Some(body)=self.inner.cipher.decrypt_artifact(&job.id,&encrypted) else{return Ok(None)};
-        Ok(Some((body,job.media_type.clone().unwrap_or_else(||"application/octet-stream".into()),job.filename.clone().unwrap_or_else(||"vipercapture.bin".into()))))
+        match &self.inner.artifacts {
+            ArtifactBackend::Local=>{
+                let encrypted=match std::fs::read(self.artifact_path(key)){Ok(bytes)=>bytes,Err(_)=>return Ok(None)};
+                let Some(body)=self.inner.cipher.decrypt_artifact(&job.id,&encrypted) else{return Ok(None)};
+                Ok(Some((body,job.media_type.clone().unwrap_or_else(||"application/octet-stream".into()),job.filename.clone().unwrap_or_else(||"vipercapture.bin".into()))))
+            }
+            ArtifactBackend::S3(store)=>{
+                let Some(found)=store.get(key).await? else{return Ok(None)};
+                Ok(Some((found.body.to_vec(),found.media_type,found.filename)))
+            }
+        }
     }
 
     pub async fn deliver_webhooks(&self, webhook_secret:&str, public_url:&str, allow_private:bool){

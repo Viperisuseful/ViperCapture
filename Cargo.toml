@@ -29,6 +29,7 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 fnmatch-regex = "0.2"
 futures = "0.3"
 hex = "0.4"
+quick-xml = "0.38"
 hmac = "0.12"
 html2md = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "avif", "gif"] }

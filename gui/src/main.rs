@@ -15,6 +15,7 @@ use gpui::component::spinner::Spinner;
 use gpui::component::switch::Switch;
 use gpui::component::*;
 use gpui::*;
+use gpui::prelude::*;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -153,7 +154,7 @@ impl CaptureStudio {
             .child(control)
     }
 
-    fn chip(&self, id: &'static str, label: String, active: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn chip(&self, id: &'static str, label: String, active: bool, cx: &mut Context<Self>, on_click: impl Fn(&mut Self, &gpui::ClickEvent, &mut Window, &mut Context<Self>) + 'static) -> Stateful<Div> {
         let theme = cx.theme();
         div()
             .id(id)
@@ -165,6 +166,7 @@ impl CaptureStudio {
             .when(active, |d| d.bg(theme.primary).text_color(theme.primary_foreground))
             .when(!active, |d| d.bg(theme.secondary).text_color(theme.secondary_foreground))
             .child(label)
+            .on_click(cx.listener(on_click))
     }
 }
 
@@ -177,11 +179,10 @@ impl Render for CaptureStudio {
             FORMATS.iter().map(|f| {
                 let active = self.format == *f;
                 let f = f.to_string();
-                self.chip(Box::leak(format!("fmt-{f}").into_boxed_str()), f.clone(), active, cx)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                self.chip(Box::leak(format!("fmt-{f}").into_boxed_str()), f.clone(), active, cx, move |this, _, _, cx| {
                         this.format = f.clone();
                         cx.notify();
-                    }))
+                    })
                     .into_any_element()
             }),
         );
@@ -190,11 +191,10 @@ impl Render for CaptureStudio {
             VIEWPORTS.iter().enumerate().map(|(index, (label, width, height))| {
                 let active = self.viewport_index == index;
                 let text = format!("{label} {width}×{height}");
-                self.chip(Box::leak(format!("vp-{index}").into_boxed_str()), text, active, cx)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                self.chip(Box::leak(format!("vp-{index}").into_boxed_str()), text, active, cx, move |this, _, _, cx| {
                         this.viewport_index = index;
                         cx.notify();
-                    }))
+                    })
                     .into_any_element()
             }),
         );
@@ -237,7 +237,7 @@ impl Render for CaptureStudio {
                             .overflow_hidden()
                             .rounded_lg()
                             .child(
-                                img(ImageSource::Resource(Resource::LocalPath(outcome.file.clone().into())))
+                                img(ImageSource::Resource(Resource::Path(std::sync::Arc::from(outcome.file.as_path()))))
                                     .object_fit(ObjectFit::Contain)
                                     .size_full(),
                             ),
@@ -274,7 +274,7 @@ impl Render for CaptureStudio {
                             .bg(theme.secondary)
                             .when(record.is_image, |d| {
                                 d.child(
-                                    img(ImageSource::Resource(Resource::LocalPath(record.file.clone().into())))
+                                    img(ImageSource::Resource(Resource::Path(std::sync::Arc::from(record.file.as_path()))))
                                         .object_fit(ObjectFit::Cover)
                                         .size_full(),
                                 )
@@ -294,7 +294,7 @@ impl Render for CaptureStudio {
             .border_r_1()
             .border_color(theme.border)
             .child(Label::new("Capture").text_xl())
-            .child(Input::new(&self.url_input).cleanable())
+            .child(Input::new(&self.url_input).cleanable(true))
             .child(self.form_row("Format", format_chips, cx))
             .child(self.form_row("Viewport", viewport_chips, cx))
             .child(

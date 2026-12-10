@@ -19,3 +19,4 @@ pub mod cli;
 pub mod captcha;
 pub mod video;
 pub mod stealth;
+pub mod s3;
