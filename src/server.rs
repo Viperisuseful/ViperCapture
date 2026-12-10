@@ -328,6 +328,17 @@ fn error_response(error: RenderError, request_id: &str) -> Response {
     response_with_request_id(&error, request_id)
 }
 
+async fn http_metrics_middleware(State(state): State<AppState>, request: AxumRequest<axum::body::Body>, next: Next) -> Response {
+    let started=std::time::Instant::now();
+    let method=request.method().to_string();
+    let route=request.extensions().get::<axum::extract::MatchedPath>().map(|p|p.as_str().to_string()).unwrap_or_else(||"unmatched".to_string());
+    let response=next.run(request).await;
+    let status=response.status().as_u16().to_string();
+    state.metrics.inc("http_requests_total",1.0,&[("method",&method),("route",&route),("status",&status)]).await;
+    state.metrics.inc("http_request_duration_seconds_sum",started.elapsed().as_secs_f64(),&[]).await;
+    response
+}
+
 async fn request_id_middleware(mut request: AxumRequest<axum::body::Body>, next: Next) -> Response {
     let supplied = request.headers().get("x-request-id").and_then(|v| v.to_str().ok()).unwrap_or("");
     let id = if supplied.is_empty() { format!("req_{}", Uuid::new_v4().simple()) } else { supplied.to_string() };
@@ -579,6 +590,13 @@ async fn render_payload_response(state: AppState, payload: RenderRequest, reques
     }
     if !headers.contains_key("X-ViperCapture-Encode-Ms") {
         headers.insert(header::HeaderName::from_static("x-vipercapture-encode-ms"), HeaderValue::from_static("0"));
+    }
+    {
+        let output=payload.recorded_output_type();
+        let cache_label=if cache_hit{"hit"}else if payload.cache{"miss"}else{"disabled"};
+        state.metrics.inc("renders_total",1.0,&[("output",output),("cache",cache_label)]).await;
+        state.metrics.inc("render_seconds_sum",render_ms as f64/1000.0,&[("output",output)]).await;
+        state.metrics.inc("queue_seconds_sum",queue_ms as f64/1000.0,&[]).await;
     }
     (StatusCode::OK, headers, artifact.body).into_response()
 }
@@ -1414,6 +1432,116 @@ async fn visual_diff_endpoint(State(state): State<AppState>, request_id: Extensi
     (StatusCode::OK,headers,bundle).into_response()
 }
 
+
+fn baseline_context(state:&AppState,name:&str,auth:&AuthContext)->Result<(Arc<ControlPlane>,String),RenderError>{
+    if name=="."||name==".."||name.is_empty()||name.len()>128||!name.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'.'|b'-')){
+        return Err(RenderError::new("baseline_name_invalid","Baseline names use letters, numbers, dot, dash, and underscore.",422,false));
+    }
+    let control=state.control.clone().filter(|_|state.config.control_enabled);
+    let (Some(control),Some(project_id))=(control,auth.project_id.clone())else{
+        return Err(RenderError::new("baselines_disabled","Project authentication is required for baselines.",503,false));
+    };
+    Ok((control,project_id))
+}
+fn baseline_document(document:&crate::control_plane::BaselineDocument)->Value{
+    json!({"name":document.name,"sha256":document.sha256,"bytes":document.bytes,"updated_at":document.updated_at})
+}
+
+async fn put_baseline(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>,axum::extract::Path(name):axum::extract::Path<String>,mut multipart:Multipart)->Response{
+    let (control,project_id)=match baseline_context(&state,&name,&auth){Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    let mut body:Option<Bytes>=None;
+    loop{
+        let field=match multipart.next_field().await{Ok(Some(f))=>f,Ok(None)=>break,Err(e)=>return render_error(RenderError::new("invalid_request",format!("Multipart input is invalid: {e}"),422,false),&request_id)};
+        if field.name()==Some("image"){
+            match field.bytes().await{Ok(bytes)=>body=Some(bytes),Err(e)=>return render_error(RenderError::new("invalid_request",format!("Multipart input is invalid: {e}"),422,false),&request_id)}
+        }
+    }
+    let Some(body)=body else{return render_error(RenderError::new("baseline_too_large","The baseline image exceeds the input limit.",413,false),&request_id)};
+    if body.is_empty()||body.len()>crate::visual_diff::MAX_DIFF_INPUT_BYTES{
+        return render_error(RenderError::new("baseline_too_large","The baseline image exceeds the input limit.",413,false),&request_id);
+    }
+    let validate_body=body.clone();
+    if let Err(error)=tokio::task::spawn_blocking(move||crate::visual_diff::validate_image(&validate_body,"baseline")).await.unwrap_or_else(|e|Err(RenderError::internal(e.to_string()))){
+        return render_error(error,&request_id);
+    }
+    match control.put_baseline(&project_id,&name,&body).await{
+        Ok((document,created))=>{
+            let _=control.audit(Some(&project_id),auth.key_id.as_deref().unwrap_or("unknown"),if created{"baseline.created"}else{"baseline.updated"},Some(&name)).await;
+            let mut r=(if created{StatusCode::CREATED}else{StatusCode::OK},Json(baseline_document(&document))).into_response();
+            r.headers_mut().insert(header::LOCATION,HeaderValue::from_str(&format!("/v1/baselines/{name}")).unwrap());
+            r.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));r
+        }
+        Err(e)=>render_error(e,&request_id),
+    }
+}
+async fn list_baselines(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>)->Response{
+    let (control,project_id)=match baseline_context(&state,"all",&auth){Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    match control.list_baselines(&project_id).await{
+        Ok(items)=>{
+            let documents:Vec<Value>=items.iter().map(baseline_document).collect();
+            let mut r=Json(json!(documents)).into_response();r.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));r
+        }
+        Err(e)=>render_error(e,&request_id),
+    }
+}
+async fn delete_baseline(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>,axum::extract::Path(name):axum::extract::Path<String>)->Response{
+    let (control,project_id)=match baseline_context(&state,&name,&auth){Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    match control.delete_baseline(&project_id,&name).await{
+        Ok(true)=>{let _=control.audit(Some(&project_id),auth.key_id.as_deref().unwrap_or("unknown"),"baseline.deleted",Some(&name)).await;StatusCode::NO_CONTENT.into_response()}
+        Ok(false)=>render_error(RenderError::new("baseline_not_found","The baseline was not found.",404,false),&request_id),
+        Err(e)=>render_error(e,&request_id),
+    }
+}
+async fn compare_baseline(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>,axum::extract::Path(name):axum::extract::Path<String>,mut multipart:Multipart)->Response{
+    let (control,project_id)=match baseline_context(&state,&name,&auth){Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    let permit=match tokio::time::timeout(Duration::from_secs(CAPTURE_QUEUE_TIMEOUT_SECONDS),state.diff_slots.clone().acquire_owned()).await{
+        Ok(Ok(permit))=>permit,
+        _=>return render_error(RenderError::new("diff_queue_busy","The visual diff queue is busy.",503,true),&request_id),
+    };
+    let mut current:Option<Bytes>=None;let mut pixel_threshold=0u8;let mut max_difference_ratio=0.0f64;
+    loop{
+        let field=match multipart.next_field().await{Ok(Some(f))=>f,Ok(None)=>break,Err(_)=>{drop(permit);return render_error(RenderError::new("diff_options_invalid","Multipart input is invalid.",422,false),&request_id)}};
+        let field_name=field.name().unwrap_or_default().to_string();
+        let bytes=match field.bytes().await{Ok(b)=>b,Err(_)=>{drop(permit);return render_error(RenderError::new("diff_options_invalid","Multipart input is invalid.",422,false),&request_id)}};
+        match field_name.as_str(){
+            "current"=>current=Some(bytes),
+            "pixel_threshold"=>{if let Ok(text)=std::str::from_utf8(&bytes){pixel_threshold=text.parse().unwrap_or(0);}}
+            "max_difference_ratio"=>{if let Ok(text)=std::str::from_utf8(&bytes){max_difference_ratio=text.parse().unwrap_or(0.0);}}
+            _=>{}
+        }
+    }
+    let Some(current)=current else{drop(permit);return render_error(RenderError::new("diff_options_invalid","current image file is required",422,false),&request_id)};
+    let baseline=match control.get_baseline(&project_id,&name).await{
+        Ok(Some(b))=>b,
+        Ok(None)=>{drop(permit);return render_error(RenderError::new("baseline_not_found","The baseline was not found.",404,false),&request_id)}
+        Err(e)=>{drop(permit);return render_error(e,&request_id)}
+    };
+    let result=tokio::task::spawn_blocking(move||crate::visual_diff::compare_images(&baseline,&current,pixel_threshold,max_difference_ratio).and_then(|result|crate::visual_diff::create_diff_bundle(&result).map(|bundle|(result,bundle)))).await;
+    drop(permit);
+    let (result,bundle)=match result{
+        Ok(Ok(pair))=>pair,
+        Ok(Err(error))=>return render_error(error,&request_id),
+        Err(error)=>return render_error(RenderError::internal(format!("visual diff worker failed: {error}")),&request_id),
+    };
+    let mut headers=HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE,HeaderValue::from_static("application/zip"));
+    headers.insert("X-ViperCapture-Diff-Passed",HeaderValue::from_str(if result.passed{"true"}else{"false"}).unwrap());
+    headers.insert("X-ViperCapture-Difference-Ratio",HeaderValue::from_str(&format!("{:.8}",result.ratio)).unwrap());
+    (StatusCode::OK,headers,bundle).into_response()
+}
+
+async fn metrics_endpoint(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>)->Response{
+    if state.config.control_enabled&&!state.config.metrics_public&&!auth.is_admin{
+        return render_error(RenderError::new("admin_unauthorized","A valid administrator token is required for metrics.",401,false),&request_id);
+    }
+    state.metrics.gauge("capture_capacity",state.config.max_concurrency as f64,&[]).await;
+    let workers=state.config.async_workers as f64;
+    state.metrics.gauge("worker_count",workers,&[]).await;
+    let body=state.metrics.prometheus().await;
+    let mut r=body.into_response();
+    r.headers_mut().insert(header::CONTENT_TYPE,HeaderValue::from_static("text/plain; version=0.0.4"));r
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
@@ -1423,6 +1551,10 @@ pub fn router(state: AppState) -> Router {
         .route("/app-config", get(app_config))
         .route("/v1/render", post(render_v1))
         .route("/v1/diff", post(visual_diff_endpoint))
+        .route("/metrics", get(metrics_endpoint))
+        .route("/v1/baselines", get(list_baselines))
+        .route("/v1/baselines/{name}", axum::routing::put(put_baseline).delete(delete_baseline))
+        .route("/v1/baselines/{name}/compare", post(compare_baseline))
         .route("/take", get(screenshotone_compatible))
         .route("/compat/urlbox/v1/render/sync", post(urlbox_compatible_sync))
         .route("/v1/signed-url", post(create_signed_url))
@@ -1451,6 +1583,7 @@ pub fn router(state: AppState) -> Router {
         .nest_service("/static", ServeDir::new("static"))
         .layer(DefaultBodyLimit::max(state.config.limits.output_bytes.max(16 * 1024 * 1024)))
         .layer(middleware::from_fn_with_state(state.clone(),auth_middleware))
+        .layer(middleware::from_fn_with_state(state.clone(),http_metrics_middleware))
         .layer(middleware::from_fn(request_id_middleware))
         .with_state(state)
 }
