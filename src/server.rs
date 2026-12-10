@@ -1576,6 +1576,7 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/__vipercapture__/identity", get(identity))
+        .route("/__vipercapture__/shutdown", axum::routing::post(shutdown_endpoint))
         .route("/openapi.json", get(openapi))
         .route("/app-config", get(app_config))
         .route("/v1/render", post(render_v1))
@@ -1615,6 +1616,20 @@ pub fn router(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(state.clone(),http_metrics_middleware))
         .layer(middleware::from_fn(request_id_middleware))
         .with_state(state)
+}
+
+async fn shutdown_endpoint(headers: axum::http::HeaderMap) -> axum::response::Response {
+    let expected = std::env::var("VIPERCAPTURE_SHUTDOWN_TOKEN").unwrap_or_default();
+    let supplied = headers.get("x-vipercapture-shutdown-token").and_then(|v| v.to_str().ok()).unwrap_or("");
+    if expected.is_empty() || supplied != expected {
+        return (axum::http::StatusCode::NOT_FOUND, "Not found").into_response();
+    }
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        #[cfg(unix)]
+        unsafe { libc::raise(libc::SIGINT); }
+    });
+    Json(json!({"stopping":true,"pid":std::process::id()})).into_response()
 }
 
 pub async fn serve(config: ServerConfig) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

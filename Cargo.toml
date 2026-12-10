@@ -12,6 +12,7 @@ repository = "https://github.com/Viperisuseful/ViperCapture"
 build = "build.rs"
 
 [dependencies]
+libc = "0.2"
 anyhow = "1"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["multipart", "macros"] }

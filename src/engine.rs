@@ -721,7 +721,7 @@ impl RenderEngine {
         Ok(RenderArtifact::new(body, "application/zip", "vipercapture-artifacts.zip").with_metadata(metadata))
     }
 
-    fn build_context_options(&self, request: &RenderRequest, video_dir: Option<&str>, profile_state: Option<&StorageState>) -> RenderResult<BrowserContextOptions> {
+    fn build_context_options(&self, request: &RenderRequest, video_dir: Option<&str>, profile_state: Option<&StorageState>, stealth_user_agent: Option<&str>) -> RenderResult<BrowserContextOptions> {
         let mut resolved = request.clone();
         apply_device_metrics(&mut resolved);
         let (desc_viewport, desc_screen, desc_dsf, is_mobile, has_touch) = device_metrics(request.environment.device);
@@ -741,6 +741,7 @@ impl RenderEngine {
         if let Some(locale) = &request.environment.locale { builder = builder.locale(locale.clone()); }
         if let Some(timezone) = &request.environment.timezone { builder = builder.timezone_id(timezone.clone()); }
         if let Some(agent) = &request.network.user_agent { builder = builder.user_agent(agent.clone()); }
+        else if let Some(ua) = stealth_user_agent { builder = builder.user_agent(ua.to_string()); }
         if let Some(geo) = &request.network.geolocation {
             builder = builder.geolocation(PwGeolocation { latitude: geo.latitude, longitude: geo.longitude, accuracy: Some(geo.accuracy) }).permissions(vec!["geolocation".into()]);
         }
@@ -777,10 +778,18 @@ impl RenderEngine {
         let video_temp = if matches!(request.output, OutputFormat::Webm | OutputFormat::Mp4 | OutputFormat::Gif) && !request.full_page {
             Some(tempfile::tempdir().map_err(|e| RenderError::internal(e.to_string()))?)
         } else { None };
+        let stealth_user_agent = if request.stealth
+            && request.network.user_agent.is_none()
+            && request.environment.device == DevicePreset::Desktop
+            && matches!(request.engine, crate::contract::BrowserEngine::Chromium)
+        {
+            introspect_browser_user_agent(browser).await
+        } else { None };
         let context_options = self.build_context_options(
             request,
             video_temp.as_ref().map(|d| d.path().to_string_lossy().as_ref().to_owned()).as_deref(),
             profile_state,
+            stealth_user_agent.as_deref(),
         )?;
         let context = browser.new_context_with_options(context_options).await.map_err(map_pw)?;
         let tracing = if request.diagnostics.bundle && request.diagnostics.include_trace {
@@ -790,7 +799,10 @@ impl RenderEngine {
             }
             tracing
         } else { None };
-        if request.stealth { context.add_init_script(stealth_script()).await.map_err(map_pw)?; }
+        if request.stealth {
+            let config = crate::stealth::stealth_config(request.environment.locale.as_deref(), request.network.user_agent.as_deref(), &request.environment.device);
+            context.add_init_script(&crate::stealth::stealth_script(&config)).await.map_err(map_pw)?;
+        }
         if request.deterministic.enabled {
             context.add_init_script(&deterministic_script(request.deterministic.timestamp_ms, request.deterministic.random_seed)).await.map_err(map_pw)?;
         }
@@ -1372,4 +1384,17 @@ async fn capture_cdp_image(session: &protocol::CDPSession, output: OutputFormat,
     let inner = result.get("result").unwrap_or(&result);
     let data = inner.get("data").and_then(Value::as_str).ok_or_else(|| RenderError::new("empty_output", "The renderer produced an empty image.", 502, true))?;
     base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| RenderError::internal(format!("Screenshot bytes could not be decoded: {e}")))
+}
+
+/// Query the browser's real user agent once per process and strip the
+/// HeadlessChrome marker, mirroring the Python stealth behaviour.
+async fn introspect_browser_user_agent(browser: &Browser) -> Option<String> {
+    static UA: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::const_new();
+    UA.get_or_init(|| async {
+        let page = browser.new_page().await.ok()?;
+        let value: Value = page.evaluate::<(), Value>("() => navigator.userAgent", None).await.ok()?;
+        page.close().await.ok();
+        let raw = value.as_str()?.to_string();
+        Some(raw.replace("HeadlessChrome/", "Chrome/"))
+    }).await.clone()
 }

@@ -9241,6 +9241,7 @@ dependencies = [
  "image",
  "itertools 0.14.0",
  "jiff 1.1.1",
+ "libc",
  "lopdf",
  "mime_guess",
  "once_cell",

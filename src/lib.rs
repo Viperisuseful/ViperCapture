@@ -18,3 +18,4 @@ pub mod diagnostics;
 pub mod cli;
 pub mod captcha;
 pub mod video;
+pub mod stealth;
