@@ -11,3 +11,6 @@ pub mod visual_diff;
 pub mod compatibility;
 pub mod signed_urls;
 pub mod async_jobs;
+pub mod control_plane;
+pub mod session_import;
+pub mod schedules;

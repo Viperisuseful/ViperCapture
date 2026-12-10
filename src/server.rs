@@ -3,6 +3,8 @@ use crate::engine::{RenderEngine, RenderLimits};
 use crate::error::{response_with_request_id, RenderError, RenderResult};
 use crate::render_cache::RenderCache;
 use crate::async_jobs::{public_job_document, public_job_log_entry, job_cursor, AsyncJobService, JobRecord, JobSettings};
+use crate::control_plane::{validate_control_configuration, ControlPlane, Metrics};
+use crate::schedules::{public_schedule_document, schedule_cursor, ScheduleService};
 use sha2::Digest;
 use axum::{
     body::Bytes,
@@ -16,7 +18,7 @@ use axum::{
     Extension, Json, Router,
 };
 use playwright_rs::api::LaunchOptions;
-use playwright_rs::protocol::{Browser, BrowserType, Playwright};
+use playwright_rs::protocol::{Browser, BrowserType, Playwright, StorageState};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -67,6 +69,13 @@ pub struct ServerConfig {
     pub public_url: String,
     pub webhook_secret: String,
     pub allow_private_webhooks: bool,
+    pub control_enabled: bool,
+    pub control_admin_token: String,
+    pub control_secret: String,
+    pub control_database: PathBuf,
+    pub allow_query_auth: bool,
+    pub metrics_public: bool,
+    pub schedules_enabled: bool,
     pub limits: RenderLimits,
 }
 impl ServerConfig {
@@ -100,6 +109,13 @@ impl ServerConfig {
             public_url: env_string("VIPERCAPTURE_PUBLIC_URL", "").trim_end_matches('/').to_string(),
             webhook_secret: env_string("VIPERCAPTURE_WEBHOOK_SECRET", ""),
             allow_private_webhooks: env_flag("VIPERCAPTURE_ALLOW_PRIVATE_WEBHOOKS", false),
+            control_enabled: false,
+            control_admin_token: String::new(),
+            control_secret: String::new(),
+            control_database: PathBuf::from(".vipercapture/control.sqlite3"),
+            allow_query_auth: env_flag("VIPERCAPTURE_ALLOW_QUERY_AUTH", true),
+            metrics_public: env_flag("VIPERCAPTURE_METRICS_PUBLIC", false),
+            schedules_enabled: std::env::var("VIPERCAPTURE_SCHEDULES").map(|v|v!="0").unwrap_or(cfg!(unix)),
             limits: RenderLimits {
                 output_bytes: env_usize("VIPERCAPTURE_MAX_OUTPUT_BYTES", 1024 * 1024 * 1024),
                 max_pixels: env_usize("VIPERCAPTURE_MAX_PIXELS", 500_000_000) as u64,
@@ -123,10 +139,13 @@ pub struct AppState {
     pub diff_slots: Arc<Semaphore>,
     pub async_result_slots: Arc<Semaphore>,
     pub jobs: Arc<RwLock<Option<AsyncJobService>>>,
+    pub schedules: Arc<RwLock<Option<ScheduleService>>>,
     pub render_cache: RenderCache,
     pub startup_error: Arc<RwLock<Option<String>>>,
     pub gpu_hardware_active: Arc<std::sync::atomic::AtomicBool>,
     pub gpu_mode: Arc<RwLock<String>>,
+    pub control: Option<Arc<ControlPlane>>,
+    pub metrics: Metrics,
 }
 
 fn gpu_launch_args(mode: &str, backend: &str) -> Vec<String> {
@@ -178,11 +197,21 @@ pub async fn create_state(config: ServerConfig) -> Result<AppState, Box<dyn std:
         config.cache_max_bytes,
         format!("hosted={};scripts={};max_pixels={}", usize::from(config.hosted), usize::from(config.allow_scripts), config.limits.max_pixels),
     )?;
+    let (control_enabled, admin_token, control_secret, control_database) = validate_control_configuration()?;
+    let mut config = config;
+    config.control_enabled = control_enabled;
+    config.control_admin_token = admin_token;
+    config.control_secret = control_secret;
+    config.control_database = control_database;
+    let control = if config.control_enabled {
+        Some(Arc::new(ControlPlane::create(config.control_database.clone(), &config.control_secret)?))
+    } else { None };
     let state = AppState {
         capture_slots: Arc::new(Semaphore::new(config.max_concurrency)),
         diff_slots: Arc::new(Semaphore::new(env_usize("VIPERCAPTURE_DIFF_CONCURRENCY", 1))),
         async_result_slots: Arc::new(Semaphore::new(env_usize("VIPERCAPTURE_ASYNC_RESULT_CONCURRENCY", 2))),
         jobs: Arc::new(RwLock::new(None)),
+        schedules: Arc::new(RwLock::new(None)),
         render_cache,
         engine: Arc::new(RenderEngine::new(crate::engine::EngineOptions {
             hosted: config.hosted,
@@ -196,6 +225,8 @@ pub async fn create_state(config: ServerConfig) -> Result<AppState, Box<dyn std:
         startup_error: Arc::new(RwLock::new(None)),
         gpu_hardware_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         gpu_mode: Arc::new(RwLock::new(config.gpu_mode.clone())),
+        control,
+        metrics: Metrics::default(),
         config: Arc::new(config),
     };
     // Warm all engines exactly like the Python service. Chromium receives the
@@ -235,6 +266,13 @@ pub async fn create_state(config: ServerConfig) -> Result<AppState, Box<dyn std:
             let public_url = state.config.public_url.clone();
             tokio::spawn(async move { webhook_service.deliver_webhooks(&secret,&public_url).await; });
         }
+        if state.config.schedules_enabled {
+            let schedule_path=service.data_dir().join("schedules.sqlite3");
+            match ScheduleService::create(schedule_path,service.clone(),state.control.clone()).await{
+                Ok(scheduler)=>{scheduler.clone().start();*state.schedules.write().await=Some(scheduler);}
+                Err(error)=>return Err(Box::new(error)),
+            }
+        }
         *state.jobs.write().await = Some(service);
     }
     Ok(state)
@@ -269,6 +307,14 @@ impl AppState {
 #[derive(Clone, Debug)]
 pub struct RequestId(pub String);
 
+#[derive(Clone, Debug, Default)]
+pub struct AuthContext {
+    pub project_id: Option<String>,
+    pub key_id: Option<String>,
+    pub scopes: Vec<String>,
+    pub is_admin: bool,
+}
+
 fn valid_request_id(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && value.as_bytes()[0].is_ascii_alphanumeric() && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
 }
@@ -292,8 +338,73 @@ async fn request_id_middleware(mut request: AxumRequest<axum::body::Body>, next:
         return error_response(RenderError::new("request_id_reserved", "The supplied request id uses a reserved internal namespace.", 422, false), "req_invalid");
     }
     request.extensions_mut().insert(RequestId(id.clone()));
+    if request.extensions().get::<AuthContext>().is_none() {
+        request.extensions_mut().insert(AuthContext::default());
+    }
     let mut response = next.run(request).await;
     if let Ok(value) = HeaderValue::from_str(&id) { response.headers_mut().insert("x-request-id", value); }
+    response
+}
+
+async fn auth_middleware(State(state): State<AppState>, mut request: AxumRequest<axum::body::Body>, next: Next) -> Response {
+    let path = request.uri().path().to_string();
+    let method = request.method().clone();
+    let protected_api = path.starts_with("/v1") || path == "/take" || path.starts_with("/compat/");
+    let signed_render = method == axum::http::Method::GET && path == "/v1/render/signed";
+    let signing_token = if state.config.signing_admin_token.is_empty() { state.config.signing_secret.as_str() } else { state.config.signing_admin_token.as_str() };
+    let authorization = request.headers().get(header::AUTHORIZATION).and_then(|v|v.to_str().ok()).unwrap_or("");
+    let signing_admin = method == axum::http::Method::POST
+        && path == "/v1/signed-url"
+        && !signing_token.is_empty()
+        && constant_time_eq(authorization.as_bytes(),format!("Bearer {signing_token}").as_bytes());
+    let mut auth=AuthContext::default();
+    let mut acquired_project: Option<String> = None;
+    let control = state.control.clone();
+    if state.config.control_enabled && constant_time_eq(authorization.as_bytes(),format!("Bearer {}",state.config.control_admin_token).as_bytes()) {
+        auth.is_admin=true;
+    } else if state.config.control_enabled && method != axum::http::Method::OPTIONS && protected_api && !signed_render && !signing_admin {
+        let request_id=request.extensions().get::<RequestId>().map(|v|v.0.clone()).unwrap_or_else(||"req_invalid".into());
+        let mut raw=authorization.strip_prefix("Bearer ").unwrap_or("").to_string();
+        if raw.is_empty() && path=="/take" && state.config.allow_query_auth {
+            if let Some(query)=request.uri().query(){
+                for pair in query.split('&'){
+                    if let Some(value)=pair.strip_prefix("access_key="){raw=percent_encoding::percent_decode_str(value).decode_utf8_lossy().into_owned();}
+                }
+            }
+        }
+        let identity=if raw.is_empty(){None}else{match control.as_ref().unwrap().authenticate(&raw).await{Ok(identity)=>identity,Err(error)=>return error_response(error,&request_id)}};
+        let Some(identity)=identity else{
+            return error_response(RenderError::new("unauthorized","A valid project API key is required.",401,false),&request_id);
+        };
+        let uses_render_capacity=path=="/take"||path=="/compat/urlbox/v1/render/sync"||(path=="/v1/render"&&method==axum::http::Method::POST);
+        let decision=match control.as_ref().unwrap().acquire(&identity,uses_render_capacity).await{Ok(v)=>v,Err(error)=>return error_response(error,&request_id)};
+        if !decision.allowed {
+            let reason=decision.reason.unwrap_or_else(||"rate_limit_exceeded".into());
+            let message=if reason=="concurrency_limit_exceeded"{"The project concurrency limit was reached."}else{"The project request rate limit was reached."};
+            return error_response(RenderError::new(&reason,message,429,true).header("Retry-After",&decision.retry_after.unwrap_or(1).to_string()),&request_id);
+        }
+        auth.project_id=Some(identity.project_id.clone());auth.key_id=Some(identity.key_id.clone());auth.scopes=identity.scopes.clone();
+        let required: &[&str]=if path.starts_with("/v1/jobs")||path.ends_with("/async"){&["jobs"]}
+            else if path.starts_with("/v1/schedules"){&["schedules"]}
+            else if path.starts_with("/v1/profiles"){&["profiles"]}
+            else if path.starts_with("/v1/baselines")||path=="/v1/diff"{&["baselines"]}
+            else if path=="/v1/certification/public-key"{&["render","jobs"]}
+            else{&["render"]};
+        if !required.iter().any(|scope|auth.scopes.iter().any(|owned|owned==scope)){
+            if uses_render_capacity{control.as_ref().unwrap().release(&identity.project_id).await;}
+            let names=required.join(", ");
+            return error_response(RenderError::new("insufficient_scope",format!("The API key requires one of these scopes: {names}."),403,false),&request_id);
+        }
+        if uses_render_capacity{acquired_project=Some(identity.project_id.clone());}
+    }
+    request.extensions_mut().insert(auth);
+    if state.config.process_role=="worker" && protected_api && !path.starts_with("/v1/admin/") {
+        if let Some(project)=acquired_project.as_deref(){control.as_ref().unwrap().release(project).await;}
+        let request_id=request.extensions().get::<RequestId>().map(|v|v.0.clone()).unwrap_or_else(||"req_invalid".into());
+        return error_response(RenderError::new("worker_only","This process accepts background work only.",503,false),&request_id);
+    }
+    let response=next.run(request).await;
+    if let Some(project)=acquired_project.as_deref(){control.as_ref().unwrap().release(project).await;}
     response
 }
 
@@ -340,7 +451,7 @@ async fn app_config(State(state): State<AppState>) -> Json<Value> {
     if !mp4_available() { outputs.retain(|v| *v != "mp4"); }
     Json(json!({
         "version": APP_VERSION.trim(),
-        "control_plane": false,
+        "control_plane": state.config.control_enabled,
         "presets": !state.config.hosted,
         "max_screenshot_pixels": state.config.limits.max_pixels,
         "max_viewport_width": state.config.limits.max_viewport_width,
@@ -359,22 +470,46 @@ async fn app_config(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
-async fn render_v1(State(state): State<AppState>, request_id: Extension<RequestId>, body: Bytes) -> Response {
+async fn render_v1(State(state): State<AppState>, request_id: Extension<RequestId>, auth: Extension<AuthContext>, body: Bytes) -> Response {
     let payload = match RenderRequest::parse_json(&body) {
         Ok(payload) => payload,
         Err(error) => return render_error(RenderError::new("invalid_request", error.0, 422, false), &request_id),
     };
-    render_payload_response(state, payload, &request_id).await
+    render_payload_response(state, payload, &request_id, &auth).await
 }
 
-async fn render_payload_response(state: AppState, payload: RenderRequest, request_id: &Extension<RequestId>) -> Response {
+async fn load_profile_state(state:&AppState,payload:&RenderRequest,auth:&AuthContext)->RenderResult<Option<StorageState>>{
+    let Some(profile_id)=&payload.profile_id else{return Ok(None)};
+    let Some(control)=state.control.clone()else{return Err(RenderError::new("profiles_disabled","Persistent browser profiles are disabled.",503,false))};
+    if state.config.control_enabled && !auth.is_admin {
+        let Some(project_id)=auth.project_id.as_deref() else{return Err(RenderError::new("profile_not_found","The browser profile was not found.",404,false))};
+        if !control.is_owner("profile",profile_id,project_id).await?{
+            return Err(RenderError::new("profile_not_found","The browser profile was not found.",404,false));
+        }
+    }
+    let Some(document)=control.get_profile_any(profile_id).await? else{return Err(RenderError::new("profile_not_found","The browser profile was not found.",404,false))};
+    let state=serde_json::from_value::<StorageState>(document).map_err(|_|RenderError::new("profile_not_found","The browser profile was not found.",404,false))?;
+    Ok(Some(state))
+}
+async fn persist_profile_state(state:&AppState,payload:&RenderRequest,saved:Option<StorageState>)->RenderResult<()>{
+    if !payload.save_profile||payload.profile_id.is_none(){return Ok(())}
+    let Some(saved)=saved else{return Ok(())};
+    let Some(control)=state.control.clone()else{return Err(RenderError::new("profiles_disabled","Persistent browser profiles are disabled.",503,false))};
+    let document=serde_json::to_value(saved).map_err(|e|RenderError::internal(e.to_string()))?;
+    if !control.put_profile_any(payload.profile_id.as_deref().unwrap_or_default(),&document).await?{
+        return Err(RenderError::new("profile_not_found","The browser profile was not found.",404,false));
+    }
+    Ok(())
+}
+
+async fn render_payload_response(state: AppState, payload: RenderRequest, request_id: &Extension<RequestId>, auth: &AuthContext) -> Response {
     if payload.delivery.webhook_url.is_some() {
         return render_error(RenderError::new("delivery_requires_async_job", "Webhook delivery is accepted only by POST /v1/jobs.", 422, false), &request_id);
     }
     if payload.output == OutputFormat::Mp4 && !mp4_available() {
         return render_error(RenderError::new("video_encoder_unavailable", "MP4 encoding requires ffmpeg with libx264 support.", 503, true), &request_id);
     }
-    let cache_namespace: Option<&str> = None;
+    let cache_namespace: Option<&str> = auth.project_id.as_deref();
     let mut artifact = if payload.cache { state.render_cache.get(&payload, cache_namespace).await } else { None };
     let mut cache_hit = artifact.is_some();
     let mut queue_ms = 0u64;
@@ -398,11 +533,13 @@ async fn render_payload_response(state: AppState, payload: RenderRequest, reques
         }
         if artifact.is_none() {
             let render_started = Instant::now();
-            let result = state.engine.render(&browser, &payload, &state.config.limits).await;
+            let profile_state = match load_profile_state(&state,&payload,auth).await { Ok(v)=>v, Err(error)=>{drop(permit);return render_error(error,&request_id)} };
+            let result = state.engine.render_with_profile_state(&browser, &payload, &state.config.limits, profile_state.as_ref()).await;
             drop(permit);
             match result {
-                Ok(rendered) => {
+                Ok((rendered,saved_state)) => {
                     render_ms = render_started.elapsed().as_millis() as u64;
+                    if let Err(error)=persist_profile_state(&state,&payload,saved_state).await{return render_error(error,&request_id)}
                     if payload.cache { state.render_cache.put(&payload, &rendered, cache_namespace).await; }
                     artifact = Some(rendered);
                 }
@@ -446,26 +583,38 @@ async fn render_payload_response(state: AppState, payload: RenderRequest, reques
     (StatusCode::OK, headers, artifact.body).into_response()
 }
 
-async fn screenshotone_compatible(State(state): State<AppState>, request_id: Extension<RequestId>, Query(query): Query<HashMap<String,String>>) -> Response {
+async fn screenshotone_compatible(State(state): State<AppState>, request_id: Extension<RequestId>, auth: Extension<AuthContext>, Query(query): Query<HashMap<String,String>>) -> Response {
     match crate::compatibility::screenshotone_request(&query) {
-        Ok(payload) => render_payload_response(state,payload,&request_id).await,
+        Ok(payload) => render_payload_response(state,payload,&request_id,&auth).await,
         Err(message) => render_error(RenderError::new("compatibility_options_invalid",message,422,false),&request_id),
     }
 }
 
-async fn urlbox_compatible_sync(State(state): State<AppState>, request_id: Extension<RequestId>, body: Bytes) -> Response {
+async fn urlbox_compatible_sync(State(state): State<AppState>, request_id: Extension<RequestId>, auth: Extension<AuthContext>, body: Bytes) -> Response {
     let document: Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(error) => return render_error(RenderError::new("compatibility_options_invalid",error.to_string(),422,false),&request_id),
     };
     match crate::compatibility::urlbox_request(document) {
-        Ok(payload) => render_payload_response(state,payload,&request_id).await,
+        Ok(payload) => render_payload_response(state,payload,&request_id,&auth).await,
         Err(message) => render_error(RenderError::new("compatibility_options_invalid",message,422,false),&request_id),
     }
 }
 
 async fn render_job_payload(state: AppState, payload: RenderRequest, job: JobRecord) -> Result<(crate::engine::RenderArtifact,u64),RenderError> {
-    let started=Instant::now();
+    let project_lease=if let Some(project_id)=project_id_from_job_request(&job.request_id){
+        if let Some(control)=state.control.clone(){
+            match control.acquire_worker(project_id).await?{
+                Some(lease)=>Some((control,lease)),
+                None=>return Err(RenderError::new("job_deferred","The project concurrency limit was reached.",503,true)),
+            }
+        }else{None}
+    }else{None};
+    let result=render_job_payload_inner(state.clone(),payload,job.clone()).await;
+    if let Some((control,lease))=project_lease{control.release_lease(lease).await;}
+    result
+}
+async fn render_job_payload_inner(state: AppState, payload: RenderRequest, job: JobRecord) -> Result<(crate::engine::RenderArtifact,u64),RenderError> {
     if payload.cache {
         if let Some(cached)=state.render_cache.get(&payload,None).await {
             if let Some(service)=state.jobs.read().await.clone() {
@@ -480,13 +629,14 @@ async fn render_job_payload(state: AppState, payload: RenderRequest, job: JobRec
     let permit=state.capture_slots.clone().acquire_owned().await.map_err(|_|RenderError::new("capture_queue_busy","The render queue is busy.",503,true))?;
     let browser=state.browser_for(payload.engine).await?;
     let render_started=Instant::now();
-    let result=state.engine.render(&browser,&payload,&state.config.limits).await;
+    let profile_state=match load_profile_state(&state,&payload,&AuthContext{is_admin:true,..AuthContext::default()}).await{Ok(v)=>v,Err(error)=>return Err(error)};
+    let result=state.engine.render_with_profile_state(&browser,&payload,&state.config.limits,profile_state.as_ref()).await;
     drop(permit);
     match result{
-        Ok(artifact)=>{
+        Ok((artifact,saved_state))=>{
             let render_ms=render_started.elapsed().as_millis() as u64;
-            if payload.cache{state.render_cache.put(&payload,&artifact,None).await;}
-            let _=started;
+            persist_profile_state(&state,&payload,saved_state).await?;
+            if payload.cache{state.render_cache.put(&payload,&artifact,project_id_from_job_request(&job.request_id)).await;}
             Ok((artifact,render_ms))
         }
         Err(error)=>Err(error),
@@ -524,6 +674,32 @@ async fn validate_webhook_target(config:&ServerConfig,url:&url::Url)->RenderResu
     }
     Ok(())
 }
+fn project_request_id(auth:&AuthContext,value:&str)->String{
+    auth.project_id.as_ref().map(|project|format!("_project-{project}:{value}")).unwrap_or_else(||value.into())
+}
+fn project_id_from_job_request(value:&str)->Option<&str>{
+    let rest=value.strip_prefix("_project-")?;
+    let (project,_)=rest.split_once(':')?;
+    if project.len()==24&&project.bytes().all(|b|b.is_ascii_hexdigit()){Some(project)}else{None}
+}
+fn job_ownership_ttl()->i64{
+    (env_usize("VIPERCAPTURE_JOB_QUEUE_TTL_SECONDS",900)+env_usize("VIPERCAPTURE_JOB_RESULT_TTL_SECONDS",3600)+env_usize("VIPERCAPTURE_JOB_METADATA_TTL_SECONDS",86400)) as i64
+}
+async fn validate_profile_access(state:&AppState,payload:&RenderRequest,auth:&AuthContext)->RenderResult<()>{
+    let _=load_profile_state(state,payload,auth).await?;
+    Ok(())
+}
+async fn check_job_access(state:&AppState,job_id:&str,auth:&AuthContext)->RenderResult<()>{
+    if state.config.control_enabled&&!auth.is_admin{
+        let Some(control)=state.control.clone()else{return Ok(())};
+        let Some(project_id)=auth.project_id.as_deref()else{return Err(RenderError::new("job_not_found","The async job was not found.",404,false))};
+        if !control.is_owner("job",job_id,project_id).await?{
+            return Err(RenderError::new("job_not_found","The async job was not found.",404,false));
+        }
+    }
+    Ok(())
+}
+
 async fn validate_job_delivery(state:&AppState,payload:&RenderRequest)->RenderResult<()> {
     if let Some(url)=&payload.delivery.webhook_url {
         if state.config.webhook_secret.len()<32 {
@@ -542,14 +718,18 @@ async fn job_service(state:&AppState)->RenderResult<AsyncJobService>{
     state.jobs.read().await.clone().ok_or_else(||RenderError::new("async_jobs_disabled","Async jobs are disabled for this ViperCapture instance.",503,false))
 }
 
-async fn create_render_job(State(state): State<AppState>, request_id: Extension<RequestId>, headers: HeaderMap, body: Bytes) -> Response {
+async fn create_render_job(State(state): State<AppState>, request_id: Extension<RequestId>, auth: Extension<AuthContext>, headers: HeaderMap, body: Bytes) -> Response {
     let service=match job_service(&state).await{Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
     let payload=match RenderRequest::parse_json(&body){Ok(v)=>v,Err(e)=>return render_error(RenderError::new("invalid_request",e.0,422,false),&request_id)};
     if let Err(error)=validate_job_delivery(&state,&payload).await{return render_error(error,&request_id)}
+    if let Err(error)=validate_profile_access(&state,&payload,&auth).await{return render_error(error,&request_id)}
     let idempotency_key=headers.get("idempotency-key").and_then(|v|v.to_str().ok());
     if let Some(key)=idempotency_key&&let Err(error)=validate_idempotency_key(key){return render_error(error,&request_id)}
-    match service.submit(&payload,&request_id.0.0,idempotency_key,None).await{
+    let namespaced_id=project_request_id(&auth,&request_id.0.0);
+    let namespaced_key=idempotency_key.map(|key|project_request_id(&auth,key));
+    match service.submit(&payload,&namespaced_id,namespaced_key.as_deref(),None).await{
         Ok(job)=>{
+            if let (Some(control),Some(project))=(state.control.clone(),auth.project_id.as_deref()){let _=control.own("job",&job.id,project,Some(job_ownership_ttl())).await;}
             let document=public_job_document(&job);
             let mut response=(StatusCode::ACCEPTED,Json(document)).into_response();
             response.headers_mut().insert(header::LOCATION,HeaderValue::from_str(&format!("/v1/jobs/{}",job.id)).unwrap());
@@ -590,7 +770,7 @@ fn canonical_bulk_payload(items:&[(Option<String>,Option<String>,RenderRequest)]
     crate::contract::canonical_json_string(&json!({"items":values})).into_bytes()
 }
 
-async fn create_bulk_render_jobs(State(state):State<AppState>,request_id:Extension<RequestId>,headers:HeaderMap,body:Bytes)->Response{
+async fn create_bulk_render_jobs(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>,headers:HeaderMap,body:Bytes)->Response{
     let service=match job_service(&state).await{Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
     let items=match parse_bulk_request(&body){Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
     let bulk_key=headers.get("idempotency-key").and_then(|v|v.to_str().ok());
@@ -602,16 +782,20 @@ async fn create_bulk_render_jobs(State(state):State<AppState>,request_id:Extensi
     }
     let bulk_fingerprint=bulk_key.map(|_|service.cipher().fingerprint_bytes(&canonical_bulk_payload(&items)));
     if let (Some(key),Some(fingerprint))=(bulk_key,bulk_fingerprint.as_ref()){
-        let envelope=bulk_internal_key("envelope",key,"");
+        let envelope=project_request_id(&auth,&bulk_internal_key("envelope",key,""));
         if let Err(error)=service.claim_bulk_idempotency(&envelope,fingerprint).await{return render_error(error,&request_id)}
     }
     let mut results=Vec::new();let mut failures=0usize;
     for (index,(id,item_key,payload)) in items.iter().enumerate(){
         let accepted=(async{
             validate_job_delivery(&state,payload).await?;
+            validate_profile_access(&state,payload,&auth).await?;
             let derived=if let Some(key)=bulk_key{bulk_internal_key("header-item",key,&format!(":{index}"))}else{item_key.as_ref().map(|v|format!("@bulk-item:{v}")).unwrap_or_default()};
+            let derived=if derived.is_empty(){derived}else{project_request_id(&auth,&derived)};
             let idempotency=if derived.is_empty(){None}else{Some(derived.as_str())};
-            service.submit(payload,&format!("{}-{}",request_id.0.0,index+1),idempotency,bulk_fingerprint.clone()).await
+            let job=service.submit(payload,&project_request_id(&auth,&format!("{}-{}",request_id.0.0,index+1)),idempotency,bulk_fingerprint.clone()).await?;
+            if let (Some(control),Some(project))=(state.control.clone(),auth.project_id.as_deref()){control.own("job",&job.id,project,Some(job_ownership_ttl())).await?;}
+            Ok::<JobRecord,RenderError>(job)
         }).await;
         match accepted{
             Ok(job)=>results.push(json!({"index":index,"id":id,"status":202,"accepted":true,"job":public_job_document(&job),"error":null})),
@@ -623,13 +807,15 @@ async fn create_bulk_render_jobs(State(state):State<AppState>,request_id:Extensi
     response
 }
 
-async fn urlbox_compatible_async(State(state):State<AppState>,request_id:Extension<RequestId>,body:Bytes)->Response{
+async fn urlbox_compatible_async(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>,body:Bytes)->Response{
     let service=match job_service(&state).await{Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
     let document:Value=match serde_json::from_slice(&body){Ok(value)=>value,Err(error)=>return render_error(RenderError::new("compatibility_options_invalid",error.to_string(),422,false),&request_id)};
     let payload=match crate::compatibility::urlbox_request(document){Ok(payload)=>payload,Err(message)=>return render_error(RenderError::new("compatibility_options_invalid",message,422,false),&request_id)};
     if let Err(error)=validate_job_delivery(&state,&payload).await{return render_error(error,&request_id)}
-    match service.submit(&payload,&request_id.0.0,None,None).await{
+    if let Err(error)=validate_profile_access(&state,&payload,&auth).await{return render_error(error,&request_id)}
+    match service.submit(&payload,&project_request_id(&auth,&request_id.0.0),None,None).await{
         Ok(job)=>{
+            if let (Some(control),Some(project))=(state.control.clone(),auth.project_id.as_deref()){let _=control.own("job",&job.id,project,Some(job_ownership_ttl())).await;}
             let document=public_job_document(&job);
             let mut response=(StatusCode::ACCEPTED,Json(document)).into_response();
             response.headers_mut().insert(header::LOCATION,HeaderValue::from_str(&format!("/v1/jobs/{}",job.id)).unwrap());
@@ -641,30 +827,32 @@ async fn urlbox_compatible_async(State(state):State<AppState>,request_id:Extensi
 }
 
 fn valid_job_id(id:&str)->bool{uuid::Uuid::parse_str(id).is_ok()}
-async fn read_render_job(State(state):State<AppState>,request_id:Extension<RequestId>,axum::extract::Path(job_id):axum::extract::Path<String>)->Response{
+async fn read_render_job(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>,axum::extract::Path(job_id):axum::extract::Path<String>)->Response{
     if !valid_job_id(&job_id){return render_error(RenderError::new("invalid_request","job_id must be a valid UUID",422,false),&request_id)}
     let service=match job_service(&state).await{Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    if let Err(error)=check_job_access(&state,&job_id,&auth).await{return render_error(error,&request_id)}
     match service.get(&job_id).await{
         Ok(Some(job))=>{let mut r=Json(public_job_document(&job)).into_response();r.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));r}
         Ok(None)=>render_error(RenderError::new("job_not_found","The async job was not found.",404,false),&request_id),
         Err(error)=>render_error(error,&request_id),
     }
 }
-async fn cancel_render_job(State(state):State<AppState>,request_id:Extension<RequestId>,axum::extract::Path(job_id):axum::extract::Path<String>)->Response{
+async fn cancel_render_job(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>,axum::extract::Path(job_id):axum::extract::Path<String>)->Response{
     if !valid_job_id(&job_id){return render_error(RenderError::new("invalid_request","job_id must be a valid UUID",422,false),&request_id)}
     let service=match job_service(&state).await{Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    if let Err(error)=check_job_access(&state,&job_id,&auth).await{return render_error(error,&request_id)}
     match service.cancel(&job_id).await{
         Ok(Some(job))=>{let mut r=Json(public_job_document(&job)).into_response();r.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));r}
         Ok(None)=>render_error(RenderError::new("job_not_found","The async job was not found.",404,false),&request_id),
         Err(error)=>render_error(error,&request_id),
     }
 }
-async fn list_render_jobs(State(state):State<AppState>,request_id:Extension<RequestId>,Query(query):Query<HashMap<String,String>>)->Response{
+async fn list_render_jobs(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>,Query(query):Query<HashMap<String,String>>)->Response{
     let service=match job_service(&state).await{Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
     let limit=query.get("limit").and_then(|v|v.parse::<usize>().ok()).unwrap_or(50).clamp(1,100);
     let after=query.get("after").map(String::as_str);
     let status=query.get("status").map(String::as_str);
-    match service.list(limit+1,after,status).await{
+    match service.list(limit+1,after,status,if state.config.control_enabled&&!auth.is_admin{auth.project_id.as_deref()}else{None}).await{
         Ok(mut records)=>{
             let has_more=records.len()>limit;records.truncate(limit);
             let next=if has_more{records.last().map(job_cursor)}else{None};
@@ -675,9 +863,10 @@ async fn list_render_jobs(State(state):State<AppState>,request_id:Extension<Requ
         Err(error)=>render_error(error,&request_id),
     }
 }
-async fn read_render_job_logs(State(state):State<AppState>,request_id:Extension<RequestId>,axum::extract::Path(job_id):axum::extract::Path<String>,Query(query):Query<HashMap<String,String>>)->Response{
+async fn read_render_job_logs(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>,axum::extract::Path(job_id):axum::extract::Path<String>,Query(query):Query<HashMap<String,String>>)->Response{
     if !valid_job_id(&job_id){return render_error(RenderError::new("invalid_request","job_id must be a valid UUID",422,false),&request_id)}
     let service=match job_service(&state).await{Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    if let Err(error)=check_job_access(&state,&job_id,&auth).await{return render_error(error,&request_id)}
     let job=match service.get(&job_id).await{Ok(Some(job))=>job,Ok(None)=>return render_error(RenderError::new("job_not_found","The async job was not found.",404,false),&request_id),Err(e)=>return render_error(e,&request_id)};
     let after=query.get("after").and_then(|v|v.parse::<i64>().ok());
     let limit=query.get("limit").and_then(|v|v.parse::<usize>().ok()).unwrap_or(200).clamp(1,500);
@@ -693,9 +882,10 @@ async fn read_render_job_logs(State(state):State<AppState>,request_id:Extension<
         Err(error)=>render_error(error,&request_id),
     }
 }
-async fn read_render_job_result(State(state):State<AppState>,request_id:Extension<RequestId>,axum::extract::Path(job_id):axum::extract::Path<String>)->Response{
+async fn read_render_job_result(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>,axum::extract::Path(job_id):axum::extract::Path<String>)->Response{
     if !valid_job_id(&job_id){return render_error(RenderError::new("invalid_request","job_id must be a valid UUID",422,false),&request_id)}
     let service=match job_service(&state).await{Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    if let Err(error)=check_job_access(&state,&job_id,&auth).await{return render_error(error,&request_id)}
     let job=match service.get(&job_id).await{Ok(Some(job))=>job,Ok(None)=>return render_error(RenderError::new("job_not_found","The async job was not found.",404,false),&request_id),Err(e)=>return render_error(e,&request_id)};
     if job.status=="expired"&&job.error_code.as_deref()==Some("async_result_expired"){
         return render_error(RenderError::new("async_result_expired","The async job result is no longer available.",410,false),&request_id);
@@ -715,6 +905,281 @@ async fn read_render_job_result(State(state):State<AppState>,request_id:Extensio
     headers.insert(header::CONTENT_DISPOSITION,HeaderValue::from_str(&format!("attachment; filename=\"{}\"",artifact.2)).unwrap_or(HeaderValue::from_static("attachment")));
     headers.insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));
     (StatusCode::OK,headers,artifact.0).into_response()
+}
+
+fn validate_ttl(value:Option<&Value>)->Result<Option<i64>,RenderError>{
+    let Some(value)=value else{return Ok(None)};
+    let Some(ttl)=value.as_i64()else{return Err(RenderError::new("invalid_request","ttl_seconds must be between 60 and 31536000",422,false))};
+    if !(60..=31_536_000).contains(&ttl){return Err(RenderError::new("invalid_request","ttl_seconds must be between 60 and 31536000",422,false));}
+    Ok(Some(ttl))
+}
+fn validate_storage_state_document(value:&Value)->Result<Value,RenderError>{
+    let object=value.as_object().ok_or_else(||RenderError::new("invalid_request","storage_state must be an object",422,false))?;
+    if object.keys().any(|key|!matches!(key.as_str(),"cookies"|"origins")){return Err(RenderError::new("invalid_request","storage_state contains an unsupported field",422,false));}
+    let cookies=object.get("cookies").and_then(Value::as_array).cloned().unwrap_or_default();
+    let origins=object.get("origins").and_then(Value::as_array).cloned().unwrap_or_default();
+    let normalized=json!({"cookies":cookies,"origins":origins});
+    serde_json::from_value::<StorageState>(normalized.clone()).map_err(|e|RenderError::new("invalid_request",format!("storage_state is invalid: {e}"),422,false))?;
+    Ok(normalized)
+}
+async fn store_profile(state:&AppState,auth:&AuthContext,storage_state:Value,ttl_seconds:Option<i64>,action:&str)->RenderResult<String>{
+    let Some(control)=state.control.clone()else{return Err(RenderError::new("profiles_disabled","Project authentication is required for profiles.",503,false))};
+    let Some(project_id)=auth.project_id.as_deref()else{return Err(RenderError::new("project_required","Use a project API key to create a profile.",422,false))};
+    let mut raw=[0u8;24];rand::RngCore::fill_bytes(&mut rand::rng(),&mut raw);
+    let profile_id=base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD,raw).replace('-',"_");
+    control.put_profile(project_id,&profile_id,&storage_state,ttl_seconds,None).await?;
+    control.audit(Some(project_id),auth.key_id.as_deref().unwrap_or("unknown"),action,Some(&profile_id)).await?;
+    Ok(profile_id)
+}
+async fn create_profile(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>,body:Bytes)->Response{
+    let document:Value=match serde_json::from_slice(&body){Ok(v)=>v,Err(e)=>return render_error(RenderError::new("invalid_request",e.to_string(),422,false),&request_id)};
+    let Some(object)=document.as_object()else{return render_error(RenderError::new("invalid_request","request body must be a JSON object",422,false),&request_id)};
+    if object.keys().any(|key|!matches!(key.as_str(),"storage_state"|"ttl_seconds")){return render_error(RenderError::new("invalid_request","unsupported profile field",422,false),&request_id)}
+    let Some(storage)=object.get("storage_state")else{return render_error(RenderError::new("invalid_request","storage_state is required",422,false),&request_id)};
+    let storage=match validate_storage_state_document(storage){Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    let ttl=match validate_ttl(object.get("ttl_seconds")){Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    match store_profile(&state,&auth,storage,ttl,"profile.created").await{
+        Ok(id)=>{let mut r=(StatusCode::CREATED,Json(json!({"id":id,"expires_in":ttl}))).into_response();r.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));r}
+        Err(e)=>render_error(e,&request_id),
+    }
+}
+async fn import_profile(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>,body:Bytes)->Response{
+    let document:Value=match serde_json::from_slice(&body){Ok(v)=>v,Err(e)=>return render_error(RenderError::new("invalid_request",e.to_string(),422,false),&request_id)};
+    let Some(object)=document.as_object()else{return render_error(RenderError::new("invalid_request","request body must be a JSON object",422,false),&request_id)};
+    if object.keys().any(|key|!matches!(key.as_str(),"content"|"format"|"origin"|"ttl_seconds")){return render_error(RenderError::new("invalid_request","unsupported profile import field",422,false),&request_id)}
+    let Some(content)=object.get("content").and_then(Value::as_str)else{return render_error(RenderError::new("invalid_request","content is required",422,false),&request_id)};
+    if content.is_empty(){return render_error(RenderError::new("invalid_request","content is required",422,false),&request_id)}
+    let format=object.get("format").and_then(Value::as_str).unwrap_or("auto");
+    let origin=object.get("origin").and_then(Value::as_str);
+    if origin.is_some_and(|v|v.len()>2048){return render_error(RenderError::new("invalid_request","origin is too long",422,false),&request_id)}
+    let ttl=match validate_ttl(object.get("ttl_seconds")){Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    let imported=match crate::session_import::import_storage_state(content,format,origin){Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    let storage=match validate_storage_state_document(&imported){Ok(v)=>v,Err(_)=>return render_error(RenderError::new("session_import_invalid","The browser session export does not match the selected format.",422,false),&request_id)};
+    let cookies=storage["cookies"].as_array().map(Vec::len).unwrap_or(0);let origins=storage["origins"].as_array().map(Vec::len).unwrap_or(0);
+    match store_profile(&state,&auth,storage,ttl,"profile.imported").await{
+        Ok(id)=>{let mut r=(StatusCode::CREATED,Json(json!({"id":id,"expires_in":ttl,"cookies":cookies,"origins":origins}))).into_response();r.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));r}
+        Err(e)=>render_error(e,&request_id),
+    }
+}
+async fn delete_profile(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>,axum::extract::Path(profile_id):axum::extract::Path<String>)->Response{
+    let Some(control)=state.control.clone()else{return render_error(RenderError::new("profiles_disabled","Project authentication is required for profiles.",503,false),&request_id)};
+    let Some(project_id)=auth.project_id.as_deref()else{return render_error(RenderError::new("profile_not_found","The browser profile was not found.",404,false),&request_id)};
+    if !match control.is_owner("profile",&profile_id,project_id).await{Ok(v)=>v,Err(e)=>return render_error(e,&request_id)}{
+        return render_error(RenderError::new("profile_not_found","The browser profile was not found.",404,false),&request_id);
+    }
+    match control.delete_profile(project_id,&profile_id).await{
+        Ok(_)=>{let _=control.audit(Some(project_id),auth.key_id.as_deref().unwrap_or("unknown"),"profile.deleted",Some(&profile_id)).await;StatusCode::NO_CONTENT.into_response()}
+        Err(e)=>render_error(e,&request_id),
+    }
+}
+
+async fn schedule_service(state:&AppState)->RenderResult<ScheduleService>{
+    state.schedules.read().await.clone().ok_or_else(||RenderError::new("schedules_disabled","Schedules are disabled for this ViperCapture instance.",503,false))
+}
+async fn require_resource_access(state:&AppState,kind:&str,resource_id:&str,auth:&AuthContext)->RenderResult<()>{
+    if state.config.control_enabled&&!auth.is_admin{
+        let Some(control)=state.control.clone()else{return Ok(())};
+        let Some(project)=auth.project_id.as_deref()else{return Err(RenderError::new(&format!("{kind}_not_found"),format!("The {kind} was not found."),404,false))};
+        if !control.is_owner(kind,resource_id,project).await?{
+            return Err(RenderError::new(&format!("{kind}_not_found"),format!("The {kind} was not found."),404,false));
+        }
+    }
+    Ok(())
+}
+fn schedule_uuid(id:&str)->RenderResult<()>{
+    if uuid::Uuid::parse_str(id).is_err(){Err(RenderError::new("invalid_request","schedule_id must be a valid UUID",422,false))}else{Ok(())}
+}
+fn parse_schedule_create(body:&[u8])->Result<(String,String,String,bool,RenderRequest),RenderError>{
+    let document:Value=serde_json::from_slice(body).map_err(|e|RenderError::new("invalid_request",e.to_string(),422,false))?;
+    let object=document.as_object().ok_or_else(||RenderError::new("invalid_request","request body must be a JSON object",422,false))?;
+    if object.keys().any(|key|!matches!(key.as_str(),"name"|"cron"|"timezone"|"enabled"|"render")){return Err(RenderError::new("invalid_request","unsupported schedule field",422,false));}
+    let name=object.get("name").and_then(Value::as_str).unwrap_or("");
+    let cron=object.get("cron").and_then(Value::as_str).unwrap_or("");
+    let timezone=object.get("timezone").and_then(Value::as_str).unwrap_or("UTC");
+    if name.is_empty()||name.len()>128{return Err(RenderError::new("invalid_request","name must contain 1 to 128 characters",422,false));}
+    if cron.is_empty()||cron.len()>128{return Err(RenderError::new("invalid_request","cron must contain 1 to 128 characters",422,false));}
+    if timezone.is_empty()||timezone.len()>64{return Err(RenderError::new("invalid_request","timezone must contain 1 to 64 characters",422,false));}
+    let enabled=object.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    let render_value=object.get("render").cloned().ok_or_else(||RenderError::new("invalid_request","render is required",422,false))?;
+    let render=RenderRequest::validate_value(render_value).map_err(|e|RenderError::new("invalid_request",e.0,422,false))?;
+    crate::schedules::validate_cron(cron,timezone)?;
+    Ok((name.into(),cron.into(),timezone.into(),enabled,render))
+}
+fn parse_schedule_update(body:&[u8])->Result<(Option<String>,Option<String>,Option<String>,Option<bool>,Option<RenderRequest>),RenderError>{
+    let document:Value=serde_json::from_slice(body).map_err(|e|RenderError::new("invalid_request",e.to_string(),422,false))?;
+    let object=document.as_object().ok_or_else(||RenderError::new("invalid_request","request body must be a JSON object",422,false))?;
+    if object.keys().any(|key|!matches!(key.as_str(),"name"|"cron"|"timezone"|"enabled"|"render")){return Err(RenderError::new("invalid_request","unsupported schedule field",422,false));}
+    fn text(object:&serde_json::Map<String,Value>,key:&str,max:usize)->Result<Option<String>,RenderError>{
+        if !object.contains_key(key)||object.get(key).is_some_and(Value::is_null){return Ok(None)}
+        let Some(value)=object.get(key).and_then(Value::as_str)else{return Err(RenderError::new("invalid_request",format!("{key} must be a string"),422,false))};
+        if value.is_empty()||value.len()>max{return Err(RenderError::new("invalid_request",format!("{key} must contain 1 to {max} characters"),422,false));}
+        Ok(Some(value.into()))
+    }
+    let enabled=if object.contains_key("enabled")&&!object["enabled"].is_null(){Some(object["enabled"].as_bool().ok_or_else(||RenderError::new("invalid_request","enabled must be a boolean",422,false))?)}else{None};
+    let render=if object.contains_key("render")&&!object["render"].is_null(){Some(RenderRequest::validate_value(object["render"].clone()).map_err(|e|RenderError::new("invalid_request",e.0,422,false))?)}else{None};
+    Ok((text(object,"name",128)?,text(object,"cron",128)?,text(object,"timezone",64)?,enabled,render))
+}
+
+async fn create_schedule(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>,body:Bytes)->Response{
+    let service=match schedule_service(&state).await{Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    let (name,cron,timezone,enabled,render)=match parse_schedule_create(&body){Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    if let Err(error)=validate_profile_access(&state,&render,&auth).await{return render_error(error,&request_id)}
+    if let Err(error)=validate_job_delivery(&state,&render).await{return render_error(error,&request_id)}
+    let schedule_id=uuid::Uuid::new_v4().to_string();
+    let payload_size=service.payload_size(&schedule_id,&render) as i64;
+    if let (Some(control),Some(project))=(state.control.clone(),auth.project_id.as_deref()){
+        if let Err(error)=control.reserve_schedule(&schedule_id,project,payload_size).await{return render_error(error,&request_id)}
+    }
+    match service.create_schedule(&name,&cron,&timezone,enabled,&render,Some(schedule_id.clone()),auth.project_id.clone()).await{
+        Ok(record)=>{
+            let mut r=(StatusCode::CREATED,Json(public_schedule_document(&record))).into_response();
+            r.headers_mut().insert(header::LOCATION,HeaderValue::from_str(&format!("/v1/schedules/{}",record.id)).unwrap());
+            r.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));r
+        }
+        Err(error)=>{
+            if let (Some(control),Some(project))=(state.control.clone(),auth.project_id.as_deref()){let _=control.disown("schedule",&schedule_id,Some(project)).await;}
+            render_error(error,&request_id)
+        }
+    }
+}
+async fn list_schedules(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>,Query(query):Query<HashMap<String,String>>)->Response{
+    let service=match schedule_service(&state).await{Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    let limit=query.get("limit").and_then(|v|v.parse::<usize>().ok()).unwrap_or(50).clamp(1,100);
+    let project=if state.config.control_enabled&&!auth.is_admin{auth.project_id.as_deref()}else{None};
+    match service.list(limit+1,query.get("after").map(String::as_str),project).await{
+        Ok(mut records)=>{
+            let has_more=records.len()>limit;records.truncate(limit);
+            let next=if has_more{records.last().map(schedule_cursor)}else{None};
+            let items:Vec<Value>=records.iter().map(public_schedule_document).collect();
+            let mut r=Json(json!({"count":items.len(),"schedules":items,"next_cursor":next})).into_response();r.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));r
+        }
+        Err(e)=>render_error(e,&request_id),
+    }
+}
+async fn read_schedule(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>,axum::extract::Path(schedule_id):axum::extract::Path<String>)->Response{
+    if let Err(e)=schedule_uuid(&schedule_id){return render_error(e,&request_id)}
+    if let Err(e)=require_resource_access(&state,"schedule",&schedule_id,&auth).await{return render_error(e,&request_id)}
+    let service=match schedule_service(&state).await{Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    match service.get(&schedule_id).await{
+        Ok(Some(record))=>{let mut r=Json(public_schedule_document(&record)).into_response();r.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));r}
+        Ok(None)=>render_error(RenderError::new("schedule_not_found","The schedule was not found.",404,false),&request_id),
+        Err(e)=>render_error(e,&request_id),
+    }
+}
+async fn update_schedule(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>,axum::extract::Path(schedule_id):axum::extract::Path<String>,body:Bytes)->Response{
+    if let Err(e)=schedule_uuid(&schedule_id){return render_error(e,&request_id)}
+    if let Err(e)=require_resource_access(&state,"schedule",&schedule_id,&auth).await{return render_error(e,&request_id)}
+    let service=match schedule_service(&state).await{Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    let record=match service.get(&schedule_id).await{Ok(Some(v))=>v,Ok(None)=>return render_error(RenderError::new("schedule_not_found","The schedule was not found.",404,false),&request_id),Err(e)=>return render_error(e,&request_id)};
+    let (name,cron,timezone,enabled,render)=match parse_schedule_update(&body){Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    if let Some(render)=&render{
+        if let Err(error)=validate_profile_access(&state,render,&auth).await{return render_error(error,&request_id)}
+        if let Err(error)=validate_job_delivery(&state,render).await{return render_error(error,&request_id)}
+        if let (Some(control),Some(project))=(state.control.clone(),record.project_id.as_deref().or(auth.project_id.as_deref())){
+            let size=service.payload_size(&schedule_id,render) as i64;
+            if let Err(error)=control.resize_schedule(&schedule_id,project,size).await{return render_error(error,&request_id)}
+        }
+    }
+    match service.update(&record,name,cron,timezone,enabled,render).await{
+        Ok(record)=>{let mut r=Json(public_schedule_document(&record)).into_response();r.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));r}
+        Err(e)=>render_error(e,&request_id),
+    }
+}
+async fn delete_schedule(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>,axum::extract::Path(schedule_id):axum::extract::Path<String>)->Response{
+    if let Err(e)=schedule_uuid(&schedule_id){return render_error(e,&request_id)}
+    if let Err(e)=require_resource_access(&state,"schedule",&schedule_id,&auth).await{return render_error(e,&request_id)}
+    let service=match schedule_service(&state).await{Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    let owner=if let Some(control)=state.control.clone(){match control.owner("schedule",&schedule_id).await{Ok(v)=>v,Err(e)=>return render_error(e,&request_id)}}else{None};
+    match service.delete(&schedule_id).await{
+        Ok(true)=>{
+            if let (Some(control),Some(owner))=(state.control.clone(),owner){let _=control.disown("schedule",&schedule_id,Some(&owner)).await;}
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(false)=>render_error(RenderError::new("schedule_not_found","The schedule was not found.",404,false),&request_id),
+        Err(e)=>render_error(e,&request_id),
+    }
+}
+
+fn control_unavailable()->RenderError{RenderError::new("control_plane_disabled","Set VIPERCAPTURE_ADMIN_TOKEN to enable the control plane.",503,false)}
+fn require_admin(state:&AppState,auth:&AuthContext)->RenderResult<Arc<ControlPlane>>{
+    if !auth.is_admin{return Err(RenderError::new("admin_required","The admin bearer token is required.",403,false));}
+    state.control.clone().ok_or_else(control_unavailable)
+}
+fn parse_project_create(body:&[u8])->Result<(String,i64,i64),RenderError>{
+    let value:Value=serde_json::from_slice(body).map_err(|e|RenderError::new("invalid_request",e.to_string(),422,false))?;
+    let object=value.as_object().ok_or_else(||RenderError::new("invalid_request","request body must be a JSON object",422,false))?;
+    if object.keys().any(|k|!matches!(k.as_str(),"name"|"requests_per_minute"|"concurrency")){return Err(RenderError::new("invalid_request","unsupported project field",422,false));}
+    let name=object.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    if name.is_empty()||name.len()>128{return Err(RenderError::new("invalid_request","name must contain 1 to 128 characters",422,false));}
+    let rpm=object.get("requests_per_minute").and_then(Value::as_i64).unwrap_or(60);
+    let concurrency=object.get("concurrency").and_then(Value::as_i64).unwrap_or(2);
+    if !(1..=100_000).contains(&rpm)||!(1..=1_000).contains(&concurrency){return Err(RenderError::new("invalid_request","project limits are outside the supported range",422,false));}
+    Ok((name.into(),rpm,concurrency))
+}
+fn parse_key_create(body:&[u8])->Result<(String,Vec<String>),RenderError>{
+    let value:Value=serde_json::from_slice(body).map_err(|e|RenderError::new("invalid_request",e.to_string(),422,false))?;
+    let object=value.as_object().ok_or_else(||RenderError::new("invalid_request","request body must be a JSON object",422,false))?;
+    if object.keys().any(|k|!matches!(k.as_str(),"name"|"scopes")){return Err(RenderError::new("invalid_request","unsupported API key field",422,false));}
+    let name=object.get("name").and_then(Value::as_str).unwrap_or("default");
+    if name.is_empty()||name.len()>128{return Err(RenderError::new("invalid_request","name must contain 1 to 128 characters",422,false));}
+    let scopes=if let Some(value)=object.get("scopes"){
+        let Some(items)=value.as_array()else{return Err(RenderError::new("invalid_request","scopes must be an array",422,false))};
+        let mut scopes=Vec::new();
+        for item in items{let Some(scope)=item.as_str()else{return Err(RenderError::new("invalid_request","scopes must be strings",422,false))};if !matches!(scope,"render"|"jobs"|"schedules"|"profiles"|"baselines"){return Err(RenderError::new("invalid_request","scopes contain an unsupported value",422,false))};scopes.push(scope.into());}
+        if scopes.is_empty(){return Err(RenderError::new("invalid_request","at least one scope is required",422,false));}
+        scopes
+    }else{vec!["render".into(),"jobs".into(),"schedules".into(),"profiles".into(),"baselines".into()]};
+    Ok((name.into(),scopes))
+}
+
+async fn create_project(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>,body:Bytes)->Response{
+    let control=match require_admin(&state,&auth){Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    let (name,rpm,concurrency)=match parse_project_create(&body){Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    match control.create_project(&name,rpm,concurrency).await{
+        Ok(document)=>{let _=control.audit(Some(document["id"].as_str().unwrap_or_default()),"admin","project.created",document["id"].as_str()).await;let mut r=(StatusCode::CREATED,Json(document)).into_response();r.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));r}
+        Err(e)=>render_error(e,&request_id),
+    }
+}
+async fn list_projects(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>)->Response{
+    let control=match require_admin(&state,&auth){Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    match control.list_projects().await{Ok(projects)=>{let mut r=Json(projects).into_response();r.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));r},Err(e)=>render_error(e,&request_id)}
+}
+async fn create_api_key(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>,axum::extract::Path(project_id):axum::extract::Path<String>,body:Bytes)->Response{
+    let control=match require_admin(&state,&auth){Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    let (name,scopes)=match parse_key_create(&body){Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    match control.create_key(&project_id,&name,scopes).await{
+        Ok(document)=>{let _=control.audit(Some(&project_id),"admin","api_key.created",document["id"].as_str()).await;let mut r=(StatusCode::CREATED,Json(document)).into_response();r.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));r}
+        Err(e)=>render_error(e,&request_id),
+    }
+}
+async fn revoke_api_key(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>,axum::extract::Path(key_id):axum::extract::Path<String>)->Response{
+    let control=match require_admin(&state,&auth){Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    match control.revoke_key(&key_id).await{
+        Ok(true)=>{let _=control.audit(None,"admin","api_key.revoked",Some(&key_id)).await;StatusCode::NO_CONTENT.into_response()}
+        Ok(false)=>render_error(RenderError::new("api_key_not_found","The API key was not found.",404,false),&request_id),
+        Err(e)=>render_error(e,&request_id),
+    }
+}
+async fn audit_events(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>,Query(query):Query<HashMap<String,String>>)->Response{
+    let control=match require_admin(&state,&auth){Ok(v)=>v,Err(e)=>return render_error(e,&request_id)};
+    let limit=query.get("limit").and_then(|v|v.parse::<i64>().ok()).unwrap_or(100).clamp(1,1000);
+    match control.audits(limit).await{Ok(events)=>{let mut r=Json(events).into_response();r.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));r},Err(e)=>render_error(e,&request_id)}
+}
+async fn operator_status(State(state):State<AppState>,request_id:Extension<RequestId>,auth:Extension<AuthContext>)->Response{
+    if let Err(e)=require_admin(&state,&auth){return render_error(e,&request_id)}
+    let browsers=state.browsers.read().await;
+    let mut browser_status=serde_json::Map::new();
+    for engine in [BrowserEngine::Chromium,BrowserEngine::Firefox,BrowserEngine::Webkit]{browser_status.insert(engine.as_str().into(),json!(browsers.get(&engine).is_some_and(|pool|pool.iter().any(|b|b.is_connected()))));}
+    let mut r=Json(json!({
+        "role":state.config.process_role,
+        "browser_connected":browsers.get(&BrowserEngine::Chromium).is_some_and(|pool|pool.iter().any(|b|b.is_connected())),
+        "browsers":browser_status,
+        "async_jobs":state.jobs.read().await.is_some(),
+        "worker_count":state.config.async_workers,
+        "control_plane":state.config.control_enabled,
+        "custom_proxies":state.config.allow_custom_proxies,
+        "captcha_handler":false,
+    })).into_response();r.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("private, no-store"));r
 }
 
 async fn certified_capture_public_key(request_id:Extension<RequestId>)->Response{
@@ -862,7 +1327,7 @@ async fn create_signed_url(State(state): State<AppState>, request_id: Extension<
     response
 }
 
-async fn render_signed(State(state): State<AppState>, request_id: Extension<RequestId>, Query(query): Query<HashMap<String,String>>) -> Response {
+async fn render_signed(State(state): State<AppState>, request_id: Extension<RequestId>, auth: Extension<AuthContext>, Query(query): Query<HashMap<String,String>>) -> Response {
     if state.config.signing_secret.is_empty() {
         return render_error(RenderError::new("signed_urls_disabled", "Signed render URLs are disabled for this ViperCapture instance.", 503, false), &request_id);
     }
@@ -880,7 +1345,7 @@ async fn render_signed(State(state): State<AppState>, request_id: Extension<Requ
         return render_error(RenderError::new("signed_profile_unsupported", "Signed render URLs cannot use persistent browser profiles.", 422, false), &request_id);
     }
     let output = payload.output;
-    let mut response = render_payload_response(state,payload,&request_id).await;
+    let mut response = render_payload_response(state,payload,&request_id,&auth).await;
     if output != OutputFormat::Html {
         if let Some(value) = response.headers().get(header::CONTENT_DISPOSITION).and_then(|v|v.to_str().ok()).map(|v|v.replacen("attachment","inline",1)).and_then(|v|HeaderValue::from_str(&v).ok()) {
             response.headers_mut().insert(header::CONTENT_DISPOSITION,value);
@@ -965,6 +1430,16 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/jobs", post(create_render_job).get(list_render_jobs))
         .route("/v1/jobs/bulk", post(create_bulk_render_jobs))
         .route("/v1/certification/public-key", get(certified_capture_public_key))
+        .route("/v1/schedules", post(create_schedule).get(list_schedules))
+        .route("/v1/schedules/{schedule_id}", get(read_schedule).patch(update_schedule).delete(delete_schedule))
+        .route("/v1/profiles", post(create_profile))
+        .route("/v1/profiles/import", post(import_profile))
+        .route("/v1/profiles/{profile_id}", delete(delete_profile))
+        .route("/v1/admin/projects", post(create_project).get(list_projects))
+        .route("/v1/admin/projects/{project_id}/keys", post(create_api_key))
+        .route("/v1/admin/keys/{key_id}", delete(revoke_api_key))
+        .route("/v1/admin/audit", get(audit_events))
+        .route("/v1/admin/status", get(operator_status))
         .route("/compat/urlbox/v1/render/async", post(urlbox_compatible_async))
         .route("/v1/jobs/{job_id}", get(read_render_job).delete(cancel_render_job))
         .route("/v1/jobs/{job_id}/logs", get(read_render_job_logs))
@@ -975,6 +1450,7 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(index))
         .nest_service("/static", ServeDir::new("static"))
         .layer(DefaultBodyLimit::max(state.config.limits.output_bytes.max(16 * 1024 * 1024)))
+        .layer(middleware::from_fn_with_state(state.clone(),auth_middleware))
         .layer(middleware::from_fn(request_id_middleware))
         .with_state(state)
 }

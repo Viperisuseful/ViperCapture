@@ -340,7 +340,7 @@ impl AsyncJobService {
         db.query_row(&query,params![job_id],row_job).optional().map_err(|e|RenderError::internal(format!("job lookup failed: {e}")))
     }
 
-    pub async fn list(&self,limit:usize,after:Option<&str>,status:Option<&str>) -> RenderResult<Vec<JobRecord>> {
+    pub async fn list(&self,limit:usize,after:Option<&str>,status:Option<&str>,project_id:Option<&str>) -> RenderResult<Vec<JobRecord>> {
         if let Some(status)=status && !matches!(status,"queued"|"running"|"succeeded"|"failed"|"cancelled"|"expired") {
             return Err(RenderError::new("invalid_job_status","The job status filter is invalid.",422,false));
         }
@@ -350,6 +350,7 @@ impl AsyncJobService {
         let mut sql=format!("SELECT {JOB_COLUMNS} FROM jobs WHERE 1=1");
         let mut values:Vec<rusqlite::types::Value>=Vec::new();
         if let Some(status)=status{sql.push_str(" AND status=?");values.push(status.to_string().into());}
+        if let Some(project_id)=project_id{sql.push_str(" AND request_id LIKE ?");values.push(format!("_project-{project_id}:%").into());}
         if let Some((created,id))=cursor{sql.push_str(" AND (created_at<? OR (created_at=? AND id<?))");values.push(time_text(created).into());values.push(time_text(created).into());values.push(id.into());}
         sql.push_str(" ORDER BY created_at DESC,id DESC LIMIT ?");values.push((limit as i64).into());
         let mut statement=db.prepare(&sql).map_err(|e|RenderError::internal(format!("job listing failed: {e}")))?;
@@ -497,6 +498,7 @@ impl AsyncJobService {
     }
 
     pub fn cipher(&self)->PayloadCipher{self.inner.cipher.clone()}
+    pub fn data_dir(&self)->PathBuf{self.inner.settings.data_dir.clone()}
 
     pub async fn claim_bulk_idempotency(&self,key:&str,fingerprint:&[u8])->RenderResult<()>{
         let db=self.inner.db.lock().await;

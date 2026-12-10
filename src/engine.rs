@@ -9,7 +9,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use fnmatch_regex::glob_to_regex;
 use playwright_rs::protocol::{
     self, Browser, BrowserContext, BrowserContextOptions, Cookie as PwCookie,
-    Geolocation as PwGeolocation, GotoOptions, Page, ProxySettings, RecordVideo,
+    Geolocation as PwGeolocation, GotoOptions, Page, ProxySettings, RecordVideo, StorageState,
     ScreenshotClip, ScreenshotOptions, ScreenshotType, Viewport as PwViewport,
 };
 use serde_json::{json, Value};
@@ -719,7 +719,7 @@ impl RenderEngine {
         Ok(RenderArtifact::new(body, "application/zip", "vipercapture-artifacts.zip").with_metadata(metadata))
     }
 
-    fn build_context_options(&self, request: &RenderRequest, video_dir: Option<&str>, har_path: Option<&str>) -> RenderResult<BrowserContextOptions> {
+    fn build_context_options(&self, request: &RenderRequest, video_dir: Option<&str>, har_path: Option<&str>, profile_state: Option<&StorageState>) -> RenderResult<BrowserContextOptions> {
         let mut resolved = request.clone();
         apply_device_metrics(&mut resolved);
         let (desc_viewport, desc_screen, desc_dsf, is_mobile, has_touch) = device_metrics(request.environment.device);
@@ -756,6 +756,7 @@ impl RenderEngine {
         if let Some(path) = har_path {
             builder = builder.record_har(protocol::RecordHar::new(path).content("embed").mode("full"));
         }
+        if let Some(state) = profile_state { builder = builder.storage_state(state.clone()); }
         let headers = header_map(&request.headers);
         if !headers.is_empty() { builder = builder.extra_http_headers(headers); }
         let _ = desc_dsf;
@@ -763,13 +764,17 @@ impl RenderEngine {
     }
 
     pub async fn render(&self, browser: &Browser, original_request: &RenderRequest, limits: &RenderLimits) -> RenderResult<RenderArtifact> {
+        self.render_with_profile_state(browser, original_request, limits, None).await.map(|pair| pair.0)
+    }
+
+    pub async fn render_with_profile_state(&self, browser: &Browser, original_request: &RenderRequest, limits: &RenderLimits, profile_state: Option<&StorageState>) -> RenderResult<(RenderArtifact, Option<StorageState>)> {
         let mut request = original_request.clone();
         apply_device_metrics(&mut request);
         let deadline = Duration::from_secs(limits.deadline_seconds);
-        tokio::time::timeout(deadline, self.render_inner(browser, &request, limits)).await.map_err(|_| RenderError::new("render_timeout", "The render exceeded its total deadline.", 504, true))?
+        tokio::time::timeout(deadline, self.render_inner(browser, &request, limits, profile_state)).await.map_err(|_| RenderError::new("render_timeout", "The render exceeded its total deadline.", 504, true))?
     }
 
-    async fn render_inner(&self, browser: &Browser, request: &RenderRequest, limits: &RenderLimits) -> RenderResult<RenderArtifact> {
+    async fn render_inner(&self, browser: &Browser, request: &RenderRequest, limits: &RenderLimits, profile_state: Option<&StorageState>) -> RenderResult<(RenderArtifact, Option<StorageState>)> {
         let video_temp = if matches!(request.output, OutputFormat::Webm | OutputFormat::Mp4 | OutputFormat::Gif) && !request.full_page {
             Some(tempfile::tempdir().map_err(|e| RenderError::internal(e.to_string()))?)
         } else { None };
@@ -780,6 +785,7 @@ impl RenderEngine {
             request,
             video_temp.as_ref().map(|d| d.path().to_string_lossy().as_ref().to_owned()).as_deref(),
             har_temp.as_ref().map(|f| f.path().to_string_lossy().as_ref().to_owned()).as_deref(),
+            profile_state,
         )?;
         let context = browser.new_context_with_options(context_options).await.map_err(map_pw)?;
         if request.stealth { context.add_init_script(stealth_script()).await.map_err(map_pw)?; }
@@ -947,8 +953,11 @@ impl RenderEngine {
             image_utils::enforce_bytes(certified.len(),limits.output_bytes)?;
             artifact = RenderArtifact::new(certified,"application/zip","vipercapture-certified.zip").with_metadata(artifact.metadata.clone());
         }
+        let saved_state = if request.save_profile {
+            Some(context.storage_state(None).await.map_err(map_pw)?)
+        } else { None };
         context.close().await.ok();
-        Ok(artifact)
+        Ok((artifact, saved_state))
     }
 
     async fn capture_image(&self, page: &Page, _context: &BrowserContext, cdp_session: Option<&protocol::CDPSession>, request: &RenderRequest, limits: &RenderLimits, navigation_status: Option<u16>, blocked_subresources: usize) -> RenderResult<RenderArtifact> {

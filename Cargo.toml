@@ -18,6 +18,7 @@ chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 clap = { version = "4", features = ["derive", "cargo"] }
 cron-parser = "0.13"
+jiff = "1.1.1"
 crossterm = "0.29"
 dirs = "7"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
