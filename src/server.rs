@@ -4432,8 +4432,14 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+static SHUTDOWN_TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 async fn shutdown_endpoint(headers: axum::http::HeaderMap) -> axum::response::Response {
-    let expected = std::env::var("VIPERCAPTURE_SHUTDOWN_TOKEN").unwrap_or_default();
+    let expected = SHUTDOWN_TOKEN
+        .get()
+        .cloned()
+        .or_else(|| std::env::var("VIPERCAPTURE_SHUTDOWN_TOKEN").ok())
+        .unwrap_or_default();
     let supplied = headers
         .get("x-vipercapture-shutdown-token")
         .and_then(|v| v.to_str().ok())
@@ -4452,6 +4458,33 @@ async fn shutdown_endpoint(headers: axum::http::HeaderMap) -> axum::response::Re
 }
 
 pub async fn serve(config: ServerConfig) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // Generate the graceful-shutdown token unless the operator supplied one,
+    // and persist it for `vipercapture kill`.
+    if std::env::var("VIPERCAPTURE_SHUTDOWN_TOKEN").is_err() {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let _ = SHUTDOWN_TOKEN.set(token.clone());
+        let data_dir = std::env::var("VIPERCAPTURE_DATA_DIR").unwrap_or_else(|_| {
+            directories::BaseDirs::new()
+                .map(|d| {
+                    d.data_dir()
+                        .join("vipercapture")
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .unwrap_or_else(|| ".vipercapture".into())
+        });
+        let dir = std::path::Path::new(&data_dir);
+        if std::fs::create_dir_all(dir).is_ok() {
+            let path = dir.join("shutdown-token");
+            if std::fs::write(&path, &token).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+    }
     let bind = format!("{}:{}", config.host, config.port);
     let state = create_state(config).await?;
     let app = router(state);

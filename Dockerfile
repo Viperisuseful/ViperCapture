@@ -10,6 +10,7 @@ COPY src ./src
 COPY assets ./assets
 COPY templates ./templates
 COPY static ./static
+COPY gui ./gui
 RUN cargo build --release --bin vipercapture \
     && strip target/release/vipercapture
 
