@@ -1,0 +1,8 @@
+The JavaScript evasion scripts in this directory are vendored from
+playwright-stealth (https://github.com/Kaliiiiiiiiii-Vinyzu/playwright_stealth),
+which is MIT licensed, and derive from puppeteer-extra-plugin-stealth
+(https://github.com/berstend/puppeteer-extra), also MIT licensed.
+
+They are embedded in the ViperCapture binary at build time and injected as
+init scripts when a render request enables stealth mode, matching the Python
+implementation's use of the same upstream package.
