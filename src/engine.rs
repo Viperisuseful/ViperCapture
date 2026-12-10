@@ -375,8 +375,8 @@ fn ensure_full_page(width: f64, height: f64, scale: f64, limits: &RenderLimits) 
 async fn load_lazy_content(page: &Page, viewport_height: u32, mode: LazyLoadMode) -> RenderResult<()> {
     if mode == LazyLoadMode::None { return Ok(()); }
     let (max_steps, delay_ms, step_ratio) = match mode {
-        LazyLoadMode::Adaptive => (20, 90.0, 0.85),
-        LazyLoadMode::Thorough => (200, 150.0, 0.85),
+        LazyLoadMode::Adaptive => (24, 75.0, 1.0),
+        LazyLoadMode::Thorough => (40, 200.0, 0.8),
         LazyLoadMode::None => unreachable!(),
     };
     let step = ((viewport_height as f64) * step_ratio).ceil().max(1.0) as u32;
@@ -853,6 +853,37 @@ impl RenderEngine {
             let media = match media { MediaEmulation::Print => protocol::Media::Print, MediaEmulation::Screen => protocol::Media::Screen };
             page.emulate_media(protocol::EmulateMediaOptions::builder().media(media).build()).await.map_err(map_pw)?;
         }
+        let assertion_failures = Arc::new(Mutex::new(Vec::<Value>::new()));
+        if !request.assertions.request_failures.is_empty() {
+            let failures = assertion_failures.clone();
+            page.on_request_failed(move |failed| {
+                let failures = failures.clone();
+                async move {
+                    let mut guard = failures.lock().await;
+                    if guard.len() < 200 {
+                        let url: String = failed.url().chars().take(2048).collect();
+                        let error: String = failed.failure().map(|f| f.to_string()).unwrap_or_else(|| "request_failed".into()).chars().take(512).collect();
+                        guard.push(json!({"url": url, "error": error}));
+                    }
+                    Ok(())
+                }
+            }).await.ok();
+            let failures = assertion_failures.clone();
+            page.on_response(move |response| {
+                let failures = failures.clone();
+                async move {
+                    let status = response.status();
+                    if status >= 400 {
+                        let mut guard = failures.lock().await;
+                        if guard.len() < 200 {
+                            let url: String = response.url().chars().take(2048).collect();
+                            guard.push(json!({"url": url, "status": status}));
+                        }
+                    }
+                    Ok(())
+                }
+            }).await.ok();
+        }
         let network_requests = Arc::new(Mutex::new(Vec::<protocol::Request>::new()));
         if request.diagnostics.bundle {
             let requests = network_requests.clone();
@@ -909,7 +940,7 @@ impl RenderEngine {
         if request.deterministic.enabled && request.deterministic.wait_for_fonts {
             page.evaluate_expression("() => document.fonts?.ready").await.ok();
         }
-        let failed_requests: Vec<Value> = Vec::new();
+        let failed_requests: Vec<Value> = assertion_failures.lock().await.clone();
         let mut matched_patterns = std::collections::HashSet::new();
         self.check_assertions(&page, &request, &failed_requests, &mut matched_patterns).await?;
 
