@@ -412,21 +412,6 @@ fn deterministic_script(timestamp_ms: u64, random_seed: u32) -> String {
     )
 }
 
-fn stealth_script() -> &'static str {
-    r#"(() => {
-        Object.defineProperty(Navigator.prototype, 'webdriver', {get: () => undefined});
-        Object.defineProperty(Navigator.prototype, 'languages', {get: () => ['en-US', 'en']});
-        Object.defineProperty(Navigator.prototype, 'plugins', {get: () => [1, 2, 3, 4, 5]});
-        const originalQuery = window.navigator.permissions?.query?.bind(window.navigator.permissions);
-        if (originalQuery) {
-            window.navigator.permissions.query = (parameters) => parameters && parameters.name === 'notifications'
-                ? Promise.resolve({state: Notification.permission})
-                : originalQuery(parameters);
-        }
-        window.chrome = window.chrome || {runtime: {}};
-    })()"#
-}
-
 fn visual_cleanup_script(cleanup: &CleanupOptions) -> Option<String> {
     let mut selectors: Vec<&str> = Vec::new();
     if cleanup.block_ads {

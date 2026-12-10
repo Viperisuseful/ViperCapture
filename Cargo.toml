@@ -23,13 +23,10 @@ chrono-tz = "0.10"
 clap = { version = "4", features = ["derive", "cargo"] }
 cron-parser = "0.13"
 jiff = "1.1.1"
-crossterm = "0.29"
 dirs = "7"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 fnmatch-regex = "0.2"
-futures = "0.3"
 hex = "0.4"
-quick-xml = "0.38"
 hmac = "0.12"
 html2md = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "avif", "gif"] }
@@ -47,14 +44,12 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
-tar = "0.4"
 flate2 = "1"
 tempfile = "3"
 thiserror = "2"
 time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io"] }
-toml = "0.9"
 tower = "0.5"
 tower-http = { version = "0.6", features = ["fs", "trace", "compression-full"] }
 tracing = "0.1"
@@ -64,12 +59,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 webp = { version = "0.3", default-features = false }
 aes-gcm = "0.10"
-atomicwrites = "0.4"
 itertools = "0.14"
 percent-encoding = "2"
-glob-match = "0.2"
 readability = "0.3"
-scraper = "0.29"
 
 [dev-dependencies]
 assert_cmd = "2"

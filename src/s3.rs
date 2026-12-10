@@ -6,7 +6,6 @@ use crate::error::{RenderError, RenderResult};
 use base64::Engine;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
-use time::OffsetDateTime;
 
 const OWNER_METADATA: &str = "vipercapture-v1";
 const MAINTENANCE_PAGE_SIZE: usize = 25;
@@ -429,7 +428,7 @@ fn xml_decode(text: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn safe_extension(filename: &str) -> String {
+pub(crate) fn safe_extension(filename: &str) -> String {
     let suffix = std::path::Path::new(filename)
         .extension()
         .and_then(|e| e.to_str())
@@ -692,5 +691,26 @@ impl S3ArtifactStore {
             && !ext.is_empty()
             && ext.len() <= 10
             && ext.chars().all(|c| c.is_ascii_alphanumeric())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_extension;
+
+    #[test]
+    fn safe_extension_accepts_common_types() {
+        assert_eq!(safe_extension("capture.PNG"), ".png");
+        assert_eq!(safe_extension("photo.jpeg"), ".jpeg");
+        assert_eq!(safe_extension("archive.webm"), ".webm");
+    }
+
+    #[test]
+    fn safe_extension_falls_back_for_unsafe_or_missing_suffixes() {
+        assert_eq!(safe_extension("no-extension"), ".bin");
+        assert_eq!(safe_extension("archive.tar.gz"), ".gz");
+        assert_eq!(safe_extension("bad.evil-script"), ".bin");
+        assert_eq!(safe_extension("long.abcdefghijklmnop"), ".bin");
+        assert_eq!(safe_extension("unicode.\u{e9}\u{e9}"), ".bin");
     }
 }

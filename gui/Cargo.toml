@@ -14,5 +14,3 @@ image = "0.25"
 directories = "6"
 open = "5"
 
-[profile.release]
-inherits = "release"

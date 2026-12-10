@@ -3,7 +3,6 @@
 //! signed URLs and content conversion.
 
 use vipercapture::contract::*;
-use vipercapture::s3;
 use vipercapture::stealth::{stealth_config, stealth_script};
 
 fn parse_request(body: &str) -> Result<RenderRequest, String> {
@@ -106,27 +105,6 @@ fn markdown_conversion_strips_scripts() {
     );
     assert!(markdown.contains("Title"));
     assert!(markdown.contains("Body text"));
-}
-
-#[test]
-fn s3_safe_extension_rules() {
-    // extension validation is internal; test through key-shape logic expectations
-    // ".png" valid, ".bin" fallback for weird names
-    assert_eq!(".png", {
-        let suffix = std::path::Path::new("capture.PNG")
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        if !suffix.is_empty()
-            && suffix.len() <= 10
-            && suffix.chars().all(|c| c.is_ascii_alphanumeric())
-        {
-            format!(".{suffix}")
-        } else {
-            ".bin".into()
-        }
-    });
 }
 
 #[test]

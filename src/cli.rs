@@ -829,23 +829,25 @@ pub async fn cmd_jobs(server: &str, key: Option<&str>, command: &JobsCommand) ->
             job_id,
             after,
             follow,
-        } => loop {
-            let mut after = *after;
-            let mut path = format!("/v1/jobs/{job_id}/logs");
-            if let Some(cursor) = after {
-                path.push_str(&format!("?after={cursor}"));
+        } => {
+            let mut cursor = *after;
+            loop {
+                let mut path = format!("/v1/jobs/{job_id}/logs");
+                if let Some(value) = cursor {
+                    path.push_str(&format!("?after={value}"));
+                }
+                let value =
+                    json_request(&client, reqwest::Method::GET, server, &path, key, None).await?;
+                print_json(&value);
+                if !follow {
+                    break;
+                }
+                if let Some(next) = value.get("next_after").and_then(Value::as_u64) {
+                    cursor = Some(next);
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
-            let value =
-                json_request(&client, reqwest::Method::GET, server, &path, key, None).await?;
-            print_json(&value);
-            if !follow {
-                break;
-            }
-            if let Some(next) = value.get("next_after").and_then(Value::as_u64) {
-                after = Some(next);
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        },
+        }
         JobsCommand::Cancel { job_id } => {
             let response = request(
                 &client,

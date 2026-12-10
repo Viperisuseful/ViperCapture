@@ -1202,6 +1202,12 @@ impl AsyncJobService {
         let signature = hex::encode(mac.finalize().into_bytes());
         let response =
             post_webhook_pinned(&url, body, timestamp, signature, &job.id, allow_private).await;
+        let error_detail = match &response {
+            Err(WebhookPostError::Validation) => ": invalid or unsafe webhook URL".to_string(),
+            Err(WebhookPostError::Network(error)) => format!(": {error}"),
+            Ok(r) if !r.status().is_success() => format!(": HTTP {}", r.status().as_u16()),
+            _ => String::new(),
+        };
         let success = response.as_ref().is_ok_and(|r| r.status().is_success());
         let nonretry = matches!(response, Err(WebhookPostError::Validation))
             || response
@@ -1235,7 +1241,7 @@ impl AsyncJobService {
                 &job.id,
                 "error",
                 "webhook.dead_lettered",
-                "Webhook delivery failed permanently.",
+                &format!("Webhook delivery failed permanently{error_detail}."),
                 job.attempt_count,
             )
             .await;
@@ -1250,7 +1256,7 @@ impl AsyncJobService {
                 "warning",
                 "webhook.retry",
                 &format!(
-                    "Webhook delivery failed (attempt {}); retrying.",
+                    "Webhook delivery failed (attempt {}){error_detail}; retrying.",
                     job.webhook_attempt_count + 1
                 ),
                 job.attempt_count,
