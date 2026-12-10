@@ -14,3 +14,4 @@ pub mod async_jobs;
 pub mod control_plane;
 pub mod session_import;
 pub mod schedules;
+pub mod diagnostics;

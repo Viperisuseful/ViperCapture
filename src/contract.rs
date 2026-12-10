@@ -172,7 +172,7 @@ pub struct CookieOptions {
 fn slash() -> String { "/".into() }
 fn lax() -> String { "Lax".into() }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkOptions {
     #[serde(default = "default_true")]
@@ -190,6 +190,11 @@ pub struct NetworkOptions {
     pub bypass_csp: bool,
     #[serde(default)]
     pub ignore_https_errors: bool,
+}
+impl Default for NetworkOptions {
+    fn default() -> Self {
+        serde_json::from_value(serde_json::json!({})).expect("empty network options deserialize")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

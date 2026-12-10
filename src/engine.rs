@@ -719,7 +719,7 @@ impl RenderEngine {
         Ok(RenderArtifact::new(body, "application/zip", "vipercapture-artifacts.zip").with_metadata(metadata))
     }
 
-    fn build_context_options(&self, request: &RenderRequest, video_dir: Option<&str>, har_path: Option<&str>, profile_state: Option<&StorageState>) -> RenderResult<BrowserContextOptions> {
+    fn build_context_options(&self, request: &RenderRequest, video_dir: Option<&str>, profile_state: Option<&StorageState>) -> RenderResult<BrowserContextOptions> {
         let mut resolved = request.clone();
         apply_device_metrics(&mut resolved);
         let (desc_viewport, desc_screen, desc_dsf, is_mobile, has_touch) = device_metrics(request.environment.device);
@@ -753,9 +753,6 @@ impl RenderEngine {
         if let Some(dir) = video_dir {
             builder = builder.record_video(RecordVideo::new(dir).size(PwViewport{width:request.viewport.width,height:request.viewport.height}));
         }
-        if let Some(path) = har_path {
-            builder = builder.record_har(protocol::RecordHar::new(path).content("embed").mode("full"));
-        }
         if let Some(state) = profile_state { builder = builder.storage_state(state.clone()); }
         let headers = header_map(&request.headers);
         if !headers.is_empty() { builder = builder.extra_http_headers(headers); }
@@ -778,16 +775,19 @@ impl RenderEngine {
         let video_temp = if matches!(request.output, OutputFormat::Webm | OutputFormat::Mp4 | OutputFormat::Gif) && !request.full_page {
             Some(tempfile::tempdir().map_err(|e| RenderError::internal(e.to_string()))?)
         } else { None };
-        let har_temp = if request.diagnostics.bundle && request.diagnostics.include_har {
-            Some(tempfile::NamedTempFile::new().map_err(|e| RenderError::internal(e.to_string()))?)
-        } else { None };
         let context_options = self.build_context_options(
             request,
             video_temp.as_ref().map(|d| d.path().to_string_lossy().as_ref().to_owned()).as_deref(),
-            har_temp.as_ref().map(|f| f.path().to_string_lossy().as_ref().to_owned()).as_deref(),
             profile_state,
         )?;
         let context = browser.new_context_with_options(context_options).await.map_err(map_pw)?;
+        let tracing = if request.diagnostics.bundle && request.diagnostics.include_trace {
+            let tracing = context.tracing().await.ok();
+            if let Some(tracing) = &tracing {
+                tracing.start(Some(protocol::TracingStartOptions::default().screenshots(true).snapshots(true))).await.ok();
+            }
+            tracing
+        } else { None };
         if request.stealth { context.add_init_script(stealth_script()).await.map_err(map_pw)?; }
         if request.deterministic.enabled {
             context.add_init_script(&deterministic_script(request.deterministic.timestamp_ms, request.deterministic.random_seed)).await.map_err(map_pw)?;
@@ -853,15 +853,15 @@ impl RenderEngine {
             let media = match media { MediaEmulation::Print => protocol::Media::Print, MediaEmulation::Screen => protocol::Media::Screen };
             page.emulate_media(protocol::EmulateMediaOptions::builder().media(media).build()).await.map_err(map_pw)?;
         }
-        let console_events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let network_requests = Arc::new(Mutex::new(Vec::<protocol::Request>::new()));
         if request.diagnostics.bundle {
-            let events = console_events.clone();
-            page.on_console(move |message| {
-                let events = events.clone();
+            let requests = network_requests.clone();
+            page.on_request_finished(move |finished| {
+                let requests = requests.clone();
                 async move {
-                    let mut guard = events.lock().await;
-                    if guard.len() < MAX_DIAGNOSTIC_EVENTS {
-                        guard.push(json!({"type":message.type_(),"text":message.text().chars().take(4096).collect::<String>()}));
+                    let mut guard = requests.lock().await;
+                    if guard.len() < crate::diagnostics::MAX_DIAGNOSTIC_EVENTS {
+                        guard.push(finished);
                     }
                     Ok(())
                 }
@@ -880,6 +880,7 @@ impl RenderEngine {
         let navigation = navigation_result.map_err(|e| {
             if timeout_error(&e) { RenderError::new("target_timeout", "The target did not become ready in time.", 504, true) } else { map_pw(e) }
         })?;
+
         if let Some(response) = navigation { navigation_status = Some(response.status()); }
         if navigation_status.is_some_and(|status| request.fail_on_status.contains(&(status as u32))) {
             let status = navigation_status.expect("checked");
@@ -941,6 +942,9 @@ impl RenderEngine {
         if request.side_outputs.as_ref().is_some_and(|v| !v.is_empty()) || request.image.thumbnails.as_ref().is_some_and(|v| !v.is_empty()) {
             artifact = Self::multi_artifact_bundle(&page, &context, &request, artifact, limits).await?;
         }
+        if request.diagnostics.bundle {
+            artifact = self.assemble_diagnostic_bundle(&page, artifact, &request, limits, &network_requests, tracing.as_ref()).await?;
+        }
         if request.certification.enabled {
             let secret = std::env::var("VIPERCAPTURE_CERTIFICATION_SECRET").unwrap_or_default();
             if secret.len() < 32 {
@@ -958,6 +962,147 @@ impl RenderEngine {
         } else { None };
         context.close().await.ok();
         Ok((artifact, saved_state))
+    }
+
+    async fn assemble_diagnostic_bundle(
+        &self,
+        page: &Page,
+        artifact: RenderArtifact,
+        request: &RenderRequest,
+        limits: &RenderLimits,
+        network_requests: &Arc<Mutex<Vec<protocol::Request>>>,
+        tracing: Option<&protocol::tracing::Tracing>,
+    ) -> RenderResult<RenderArtifact> {
+        use crate::diagnostics as diag;
+        // Enrich stored responses into network events while the context is
+        // still open; driver lookups fail after close.
+        let mut events: Vec<Value> = Vec::new();
+        {
+            let finished_requests = network_requests.lock().await;
+            for req in finished_requests.iter() {
+                let Some(response) = req.response().await.ok().flatten() else { continue; };
+                let url = response.url().to_string();
+                let status = response.status();
+                let status_text = response.status_text().to_string();
+                let response_headers_array: Vec<(String, String)> = match response.headers_array().await {
+                    Ok(entries) => entries.iter().map(|entry| (entry.name.clone(), entry.value.clone())).collect(),
+                    Err(_) => response.headers().iter().map(|(name, value)| (name.clone(), value.clone())).collect(),
+                };
+                let method = req.method();
+                let resource_type = req.resource_type().to_string();
+                let request_url = req.url();
+                let request_headers: Vec<(String, String)> = match req.headers_array().await {
+                    Ok(entries) => entries.iter().map(|entry| (entry.name.clone(), entry.value.clone())).collect(),
+                    Err(_) => req.headers().iter().map(|(name, value)| (name.clone(), value.clone())).collect(),
+                };
+                let mut timing = json!({});
+                if let Ok(raw) = req.timing().await {
+                    timing = json!({
+                        "startTime": raw.start_time,
+                        "domainLookupStart": raw.domain_lookup_start,
+                        "domainLookupEnd": raw.domain_lookup_end,
+                        "connectStart": raw.connect_start,
+                        "secureConnectionStart": raw.secure_connection_start,
+                        "connectEnd": raw.connect_end,
+                        "requestStart": raw.request_start,
+                        "responseStart": raw.response_start,
+                        "responseEnd": raw.response_end,
+                    });
+                }
+                let mut combined: Vec<(String, String)> = request_headers.clone();
+                combined.extend(response_headers_array.iter().cloned());
+                let observed = response.http_version().await.ok();
+                let version = diag::har_http_version(observed.as_deref(), &url, &combined);
+                let mime_type = diag::mime_type_from_headers(&response_headers_array);
+                let content_size = diag::decoded_content_size(&response_headers_array);
+                let body_size = diag::content_size_from_headers(&response_headers_array);
+                let mut started = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                if let Some(start_ms) = timing.get("startTime").and_then(Value::as_f64) {
+                    if start_ms > 1e11 {
+                        if let Some(stamp) = chrono::DateTime::from_timestamp_millis(start_ms as i64) {
+                            started = stamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                        }
+                    }
+                }
+                let safe_request = diag::safe_har_headers(&request_headers);
+                let safe_response = diag::safe_har_headers(&response_headers_array);
+                let mut redirect = String::new();
+                for header in &safe_response {
+                    if header.get("name").and_then(Value::as_str).unwrap_or("").eq_ignore_ascii_case("location") {
+                        redirect = header.get("value").and_then(Value::as_str).unwrap_or("").to_string();
+                        break;
+                    }
+                }
+                events.push(json!({
+                    "timestamp": started,
+                    "method": method,
+                    "url": diag::diagnostic_url(&url),
+                    "status": status,
+                    "status_text": status_text,
+                    "resource_type": resource_type,
+                    "http_version": version,
+                    "request_headers": safe_request,
+                    "response_headers": safe_response,
+                    "mime_type": mime_type,
+                    "content_size": content_size,
+                    "body_size": body_size,
+                    "timing": timing,
+                    "redirect_url": redirect,
+                    "_request_url": request_url,
+                }));
+            }
+        }
+        // Backfill unknown versions from Resource Timing on every engine.
+        if request.diagnostics.include_har || request.diagnostics.include_network || request.diagnostics.include_warc {
+            if let Ok(raw) = page.evaluate::<Value, Value>(crate::diagnostics::PERFORMANCE_PROTOCOL_SCRIPT, None).await {
+                if let Some(map) = raw.as_object() {
+                    diag::apply_observed_http_versions(&mut events, map);
+                }
+            }
+        }
+        // Stop tracing and redact the archive.
+        let mut trace_zip: Option<Vec<u8>> = None;
+        if let Some(tracing) = tracing {
+            let directory = tempfile::tempdir().map_err(|e| RenderError::internal(e.to_string()))?;
+            let path = directory.path().join("trace.zip");
+            let stopped = tracing.stop(Some(protocol::TracingStopOptions::default().path(path.to_string_lossy().to_string()))).await;
+            if stopped.is_ok() {
+                let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+                if size > limits.output_bytes as u64 {
+                    return Err(RenderError::new("output_too_large", "The raw trace exceeds the output limit.", 413, false));
+                }
+                if let Ok(bytes) = std::fs::read(&path) {
+                    let limit = limits.output_bytes;
+                    let redacted = tokio::task::spawn_blocking(move || diag::redact_trace_archive(&bytes, limit)).await
+                        .map_err(|e| RenderError::internal(e.to_string()))??;
+                    trace_zip = Some(redacted);
+                }
+            } else {
+                tracing.stop(None).await.ok();
+            }
+        }
+        let mut console: Vec<Value> = Vec::new();
+        for message in page.console_messages().iter().take(crate::diagnostics::MAX_DIAGNOSTIC_EVENTS) {
+            console.push(json!({"type":message.type_(),"text":message.text().chars().take(4096).collect::<String>()}));
+        }
+        let body_bytes = artifact.body.clone();
+        let filename = artifact.filename.clone();
+        let media_type = artifact.media_type.clone();
+        let metadata = artifact.metadata.clone();
+        let include_console = request.diagnostics.include_console;
+        let include_network = request.diagnostics.include_network;
+        let include_har = request.diagnostics.include_har;
+        let include_warc = request.diagnostics.include_warc;
+        let output_limit = limits.output_bytes;
+        let body = tokio::task::spawn_blocking(move || {
+            diag::diagnostic_bundle(
+                &body_bytes, &filename, &media_type, &metadata,
+                &console, &events,
+                include_console, include_network, include_har, include_warc,
+                trace_zip, output_limit,
+            )
+        }).await.map_err(|e| RenderError::internal(e.to_string()))??;
+        Ok(RenderArtifact::new(body, "application/zip", "vipercapture-diagnostics.zip").with_metadata(artifact.metadata.clone()))
     }
 
     async fn capture_image(&self, page: &Page, _context: &BrowserContext, cdp_session: Option<&protocol::CDPSession>, request: &RenderRequest, limits: &RenderLimits, navigation_status: Option<u16>, blocked_subresources: usize) -> RenderResult<RenderArtifact> {
