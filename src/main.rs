@@ -59,6 +59,10 @@ enum Command {
     },
     /// Install Playwright browser binaries used by the service.
     InstallBrowsers,
+    /// Stop a running local API server gracefully.
+    Kill,
+    /// Open the desktop capture studio (requires the vipercapture-gui binary).
+    Gui,
 }
 
 #[tokio::main]
@@ -96,5 +100,7 @@ async fn run(cli: Cli) -> cli::CliResult<()> {
         Command::InstallBrowsers => {
             playwright_rs::install_browsers(None).await.map_err(|e| cli::CliError::new(e.to_string()))
         }
+        Command::Kill => cli::cmd_kill(&server).await,
+        Command::Gui => cli::cmd_gui(),
     }
 }

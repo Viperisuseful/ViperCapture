@@ -42,9 +42,9 @@ On Windows PowerShell:
 irm https://raw.githubusercontent.com/Viperisuseful/ViperCapture/master/scripts/install.ps1 | iex
 ```
 
-The installers add `vipercapture` to your `PATH`. If they can't find Python 3.11 or newer, they use [uv](https://docs.astral.sh/uv/) to install Python 3.12, and install uv first if needed.
+The installers build the Rust binary with Cargo (install Rust from [rustup.rs](https://rustup.rs) if needed) and add `vipercapture` to your `PATH`. For a zero-build setup, use the Docker image instead.
 
-Run `vipercapture`. On Linux and macOS, open a new terminal first. The first run creates a private environment, installs Python dependencies with Chromium, Firefox, and WebKit, starts the API at `http://127.0.0.1:8000/v1`, and opens the web UI at `http://127.0.0.1:8000`.
+Run `vipercapture serve`. The first run downloads Chromium, Firefox, and WebKit browser builds, starts the API at `http://127.0.0.1:8000/v1`, and serves the web UI at `http://127.0.0.1:8000`. `vipercapture gui` opens the GPU-accelerated desktop capture studio on Linux, macOS, and Windows.
 
 | Command | Action |
 | --- | --- |
@@ -78,15 +78,17 @@ Compose binds to loopback by default and keeps durable queue state, encryption k
 
 ### From source
 
-This path needs Python 3.11 or newer.
+This path needs a Rust toolchain (1.100 or newer) and FFmpeg.
 
 ```bash
 git clone https://github.com/Viperisuseful/ViperCapture.git
 cd ViperCapture
-python launch.py
+cargo build --release
+./target/release/vipercapture install-browsers
+./target/release/vipercapture serve
 ```
 
-`python launch.py` runs the same setup path as `vipercapture`. It prefers `uv` when available on `PATH` and falls back to `venv` and `pip`.
+The binary is self-contained: the service, the CLI, the job workers, and the scheduler all ship in one executable.
 
 ## Your first capture
 

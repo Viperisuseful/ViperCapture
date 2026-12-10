@@ -15,19 +15,19 @@ Install Python 3.11 or newer. [uv](https://docs.astral.sh/uv/getting-started/ins
 ```bash
 git clone https://github.com/YOUR_USERNAME/ViperCapture.git
 cd ViperCapture
-python launch.py
+cargo run -- serve
 ```
 
-`python launch.py` is the development startup path; end users install the `vipercapture` CLI as described in [README.md](README.md). When `uv` is on `PATH`, the launcher uses it to create `.venv` and install `requirements.txt`, then installs Chromium, Firefox, and WebKit and starts the app. Without `uv`, it falls back to `python -m venv` and `pip`. Set `VIPERCAPTURE_USE_UV=0` to force `pip`.
+`cargo run -- serve` is the development startup path; end users install the `vipercapture` CLI as described in [README.md](README.md). The first run downloads the Chromium, Firefox, and WebKit browser builds; `vipercapture install-browsers` performs that step explicitly.
 
 Manual `pip` setup also works:
 
 ```bash
-python -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
+cargo build
+./target/debug/vipercapture install-browsers
 ```
 
-On Windows, run `.venv\Scripts\python -m pip install -r requirements.txt`.
+On Windows, run `target\debug\vipercapture.exe install-browsers`.
 
 ## Prepare a change
 

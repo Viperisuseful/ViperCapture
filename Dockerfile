@@ -1,32 +1,50 @@
-FROM python:3.12-slim@sha256:d657ab0ade19f404a6ccc883ab399540de667aff751748ce23c07330c5a89e64
+# ViperCapture — Rust implementation.
+# Stage one compiles the self-contained service binary; stage two assembles
+# a slim runtime with Chromium, Firefox, WebKit, and FFmpeg.
 
-# Official uv distroless image; pin tag + index digest for reproducible builds.
-COPY --from=ghcr.io/astral-sh/uv:0.12.10@sha256:2bb3ebca0a796a155094a27773d290c4b074572e6107f171d88d086682fd2500 \
-    /uv /uvx /bin/
+FROM rust:1.100-bookworm AS build
 
-ENV PYTHONUNBUFFERED=1 \
-    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
-    UV_SYSTEM_PYTHON=1
+WORKDIR /build
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY src ./src
+COPY assets ./assets
+COPY templates ./templates
+COPY static ./static
+RUN cargo build --release --bin vipercapture \
+    && strip target/release/vipercapture
 
-WORKDIR /app
-COPY requirements.txt ./
+FROM debian:bookworm-slim
+
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg \
+    && apt-get install -y --no-install-recommends \
+        ffmpeg \
+        curl \
+        ca-certificates \
+        libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 \
+        libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 \
+        libxrandr2 libgbm1 libasound2 libpango-1.0-0 libcairo2 \
+        libatspi2.0-0 libx11-6 libxcb1 libxext6 libxi6 libxtst6 \
+        libglib2.0-0 libdbus-1-3 libexpat1 libx11-xcb1 libxcursor1 \
+        libxss1 libgtk-3-0 libwoff1 libopus0 libwebp7 libwebpdemux2 \
+        libwebpmux3 libenchant-2-2 libsecret-1-0 libhyphen0 libxerces-c3.2 \
+        libgl1 libegl1 libgles2 fonts-liberation \
     && rm -rf /var/lib/apt/lists/* \
-    && uv pip install --system --no-cache -r requirements.txt \
-    && rm -f /bin/uv /bin/uvx \
-    && python -m playwright install --with-deps --no-shell chromium firefox webkit \
     && useradd --create-home --uid 10001 vipercapture \
-    && mkdir -p /data \
+    && mkdir -p /data /ms-playwright \
     && chown -R vipercapture:vipercapture /data /ms-playwright
 
-COPY --chown=vipercapture:vipercapture . .
-RUN python -m compileall -q vipercapture launch.py \
-    && chown -R vipercapture:vipercapture __pycache__ vipercapture
+COPY --from=build --chown=vipercapture:vipercapture /build/target/release/vipercapture /usr/local/bin/vipercapture
+
 USER vipercapture
+# Browser installation also seeds the embedded playwright driver cache in the
+# service user's home directory, so first render needs no downloads.
+RUN vipercapture install-browsers
+
 ENV VIPERCAPTURE_DATA_DIR=/data
 EXPOSE 8000
 VOLUME ["/data"]
 HEALTHCHECK --interval=30s --timeout=3s --start-period=30s --retries=3 \
-  CMD python -c "import http.client; c = http.client.HTTPConnection('127.0.0.1', 8000, timeout=2); c.request('GET', '/ready'); raise SystemExit(0 if c.getresponse().status == 200 else 1)" || exit 1
-CMD ["uvicorn", "vipercapture.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--ws", "none"]
+  CMD curl -fsS -o /dev/null http://127.0.0.1:8000/ready || exit 1
+CMD ["vipercapture", "serve", "--host", "0.0.0.0", "--port", "8000"]

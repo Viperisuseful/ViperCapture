@@ -7,10 +7,12 @@ const CHROME_APP: &str = include_str!("../assets/stealth/evasions/chrome.app.js"
 const CHROME_CSI: &str = include_str!("../assets/stealth/evasions/chrome.csi.js");
 const CHROME_HAIRLINE: &str = include_str!("../assets/stealth/evasions/chrome.hairline.js");
 const CHROME_LOAD_TIMES: &str = include_str!("../assets/stealth/evasions/chrome.load.times.js");
+#[allow(dead_code)]
 const CHROME_RUNTIME: &str = include_str!("../assets/stealth/evasions/chrome.runtime.js");
 const ERROR_PROTOTYPE: &str = include_str!("../assets/stealth/evasions/error.prototype.js");
 const IFRAME_CONTENT_WINDOW: &str = include_str!("../assets/stealth/evasions/iframe.contentWindow.js");
 const MEDIA_CODECS: &str = include_str!("../assets/stealth/evasions/media.codecs.js");
+#[allow(dead_code)]
 const NAV_HW_CONCURRENCY: &str = include_str!("../assets/stealth/evasions/navigator.hardwareConcurrency.js");
 const NAV_LANGUAGES: &str = include_str!("../assets/stealth/evasions/navigator.languages.js");
 const NAV_PERMISSIONS: &str = include_str!("../assets/stealth/evasions/navigator.permissions.js");
@@ -47,8 +49,10 @@ pub fn stealth_script(config: &StealthConfig) -> String {
     body.push('\n');
     body.push_str(MAGIC_ARRAYS);
     body.push('\n');
+    // Matches playwright-stealth 2.x exactly: chrome_runtime, sec_ch_ua,
+    // webgl_vendor and the dead hardwareConcurrency evasion are not emitted.
     for script in [
-        CHROME_APP, CHROME_CSI, CHROME_HAIRLINE, CHROME_LOAD_TIMES, CHROME_RUNTIME,
+        CHROME_APP, CHROME_CSI, CHROME_HAIRLINE, CHROME_LOAD_TIMES,
         IFRAME_CONTENT_WINDOW, MEDIA_CODECS, NAV_LANGUAGES, NAV_PERMISSIONS, NAV_PLATFORM,
         NAV_PLUGINS, NAV_USER_AGENT, NAV_USER_AGENT_DATA, NAV_VENDOR, NAV_WEBDRIVER, ERROR_PROTOTYPE,
     ] {

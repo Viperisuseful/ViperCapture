@@ -112,7 +112,7 @@ On Ubuntu and other apt-based Linux distributions, the first launch may prompt f
 
 [GHSA-jwv3-5hgf-82ww](https://github.com/advisories/GHSA-jwv3-5hgf-82ww) is fixed in `cryptography` 49.0.0. PyCA dropped Intel macOS wheels in that release ([changelog](https://cryptography.io/en/latest/changelog/#v49-0-0)). PyPI releases for [49.0.0](https://pypi.org/project/cryptography/49.0.0/#files), [50.0.0](https://pypi.org/project/cryptography/50.0.0/#files), and [50.0.1](https://pypi.org/project/cryptography/50.0.1/#files) ship `macosx_11_0_arm64` wheels and a source distribution only, with no `x86_64` or `universal2` wheel for CPython 3.11 or newer. The last Intel and `universal2` wheels belong to vulnerable 48.0.1. Do not install them.
 
-On Intel Macs, `launch.py` builds the official source distribution instead. Before installing dependencies, it checks for a C compiler, Rust 1.83.0 or newer, and a non-Apple OpenSSL prefix, then sets `OPENSSL_DIR` and `PKG_CONFIG_PATH` from Homebrew or MacPorts. If a build tool is missing, it exits with the [PyCA macOS build steps](https://cryptography.io/en/latest/installation/#building-cryptography-on-macos):
+On Intel Macs, build from source with Cargo. Rust 1.100 or newer is required:
 
 ```bash
 xcode-select --install
@@ -134,10 +134,10 @@ On Windows PowerShell, run `irm https://astral.sh/uv/install.ps1 | iex`. Then cl
 ```bash
 git clone https://github.com/Viperisuseful/ViperCapture.git
 cd ViperCapture
-python launch.py
+cargo build --release && ./target/release/vipercapture serve
 ```
 
-`python launch.py` runs the same startup path as `vipercapture`. When `uv` is on `PATH`, the launcher creates `.venv` and installs `requirements.txt` with `uv`. Otherwise it falls back to `venv` and `pip`. Set `VIPERCAPTURE_USE_UV=0` to force `pip` even when `uv` is installed.
+The release binary is self-contained: the service, CLI, job workers, and scheduler ship in one executable. `vipercapture install-browsers` downloads the browser builds once; after that the service starts in well under a second.
 
 ### Run with Docker
 
@@ -250,7 +250,7 @@ VIPERCAPTURE_BROWSER_RECYCLE_RENDERS=1000
 VIPERCAPTURE_CACHE_TTL_SECONDS=86400
 ```
 
-Put them in the `.env` file beside `docker-compose.yml` or export them before running `python launch.py`. `GET /app-config` reports the active limits, and ViperCapture enforces them across direct renders, async jobs, schedules, bulk jobs, and viewport packs. Output pixels are roughly `width * height * device_scale_factor^2`, and full-page height is measured after load.
+Put them in the `.env` file beside `docker-compose.yml` or export them before running `cargo build --release && ./target/release/vipercapture serve`. `GET /app-config` reports the active limits, and ViperCapture enforces them across direct renders, async jobs, schedules, bulk jobs, and viewport packs. Output pixels are roughly `width * height * device_scale_factor^2`, and full-page height is measured after load.
 
 Never remove the pixel limit on an Internet-facing server. Combine it with an application memory cap, a request timeout, and low Chromium concurrency so one extreme page cannot exhaust the host.
 
@@ -330,15 +330,13 @@ Run the frontend build and cross-browser smoke check:
 
 ```bash
 uv venv
-uv pip install -r requirements.txt
-.venv/bin/python -m playwright install --with-deps chromium firefox webkit
+cargo build --release
+./target/release/vipercapture install-browsers
 npm ci --prefix frontend && npm run lint --prefix frontend && npm run build --prefix frontend
-.venv/bin/python scripts/smoke.py
+python3 scripts/smoke.py
 ```
 
-Without `uv`, create the environment with `python -m venv .venv` and install packages with `.venv/bin/python -m pip install -r requirements.txt`, then run the same Playwright, frontend, and smoke commands.
-
-On macOS, omit `--with-deps`. On Windows, use `.venv\Scripts\python -m pip install -r requirements.txt` and `.venv\Scripts\python` for Playwright and smoke, and omit `--with-deps`.
+On Windows, use `target\release\vipercapture.exe` for the install and serve commands.
 
 `scripts/smoke.py` starts a temporary local server and checks Chromium, Firefox, WebKit, OpenAPI, health, and output dimensions. Pass `--base-url http://host:port` to verify an already running deployment. For an authenticated deployment, set `VIPERCAPTURE_SMOKE_TOKEN` to an API key or administrator token.
 

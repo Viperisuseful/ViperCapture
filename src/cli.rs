@@ -883,3 +883,62 @@ pub enum PresetCommand {
     Save { name: String, #[arg(long)] from_json: String },
     Delete { name: String },
 }
+
+/// Gracefully stop the local API server using its shutdown token.
+pub async fn cmd_kill(server: &str) -> Result<(), CliError> {
+    let data_dir = std::env::var("VIPERCAPTURE_DATA_DIR").unwrap_or_else(|_| {
+        directories::BaseDirs::new().map(|d| d.data_dir().join("vipercapture").to_string_lossy().into_owned()).unwrap_or_else(|| ".vipercapture".into())
+    });
+    let token_path = std::path::Path::new(&data_dir).join("shutdown-token");
+    let token = std::fs::read_to_string(&token_path).map_err(|_| CliError::new(format!(
+        "No shutdown token found at {}. Is a local server running?",
+        token_path.display()
+    )))?;
+    let url = format!("{}/__vipercapture__/shutdown", server.trim_end_matches('/'));
+    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(10)).build().map_err(|e| CliError::new(e.to_string()))?;
+    let response = client
+        .post(&url)
+        .header("x-vipercapture-shutdown-token", token.trim())
+        .send()
+        .await
+        .map_err(|e| CliError::new(format!("The server at {server} is unreachable: {e}")))?;
+    if response.status().is_success() {
+        println!("{{\"ok\":true,\"stopping\":true}}");
+        Ok(())
+    } else {
+        Err(CliError::new(format!("The server refused the shutdown request (HTTP {}).", response.status())))
+    }
+}
+
+/// Open the desktop capture studio by launching the companion GUI binary.
+pub fn cmd_gui() -> Result<(), CliError> {
+    let binary = if cfg!(windows) { "vipercapture-gui.exe" } else { "vipercapture-gui" };
+    let own_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf()));
+    let candidates: Vec<std::path::PathBuf> = [
+        own_dir.map(|d| d.join(binary)),
+        which_gui(binary),
+    ].into_iter().flatten().collect();
+    for candidate in &candidates {
+        if candidate.is_file() {
+            return std::process::Command::new(candidate)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| CliError::new(format!("The capture studio could not be started: {e}")));
+        }
+    }
+    std::process::Command::new(binary)
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| CliError::new("The desktop capture studio (vipercapture-gui) is not installed. Build it with `cargo build --release -p vipercapture-gui`.".to_string()))
+}
+
+fn which_gui(binary: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}

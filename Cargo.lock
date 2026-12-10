@@ -9238,6 +9238,7 @@ dependencies = [
  "clap",
  "cron-parser",
  "crossterm",
+ "directories",
  "dirs 7.0.0",
  "ed25519-dalek",
  "flate2",
