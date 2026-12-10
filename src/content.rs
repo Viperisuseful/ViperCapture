@@ -120,13 +120,33 @@ static SETEXT_H1: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?m)^(.{1,500})\n=+\n?
 static SETEXT_H2: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?m)^(.{1,500})\n-+\n?").unwrap());
 static CLOSED_ATX: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?m)^(#{3,6}) (.*?)\s+#+\s*$").unwrap());
 
+/// Strip elements markdownify/BeautifulSoup drop before conversion so script
+/// and style source never leaks into extracted Markdown. Raw-text elements
+/// cannot contain their own end tag per the HTML specification, so a lazy
+/// match is correct for script and style; template and noscript are best
+/// effort for well-formed input.
+static SCRIPT_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<script\b[^>]*>.*?</script\s*>").unwrap());
+static STYLE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<style\b[^>]*>.*?</style\s*>").unwrap());
+static TEMPLATE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<template\b[^>]*>.*?</template\s*>").unwrap());
+static NOSCRIPT_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<noscript\b[^>]*>.*?</noscript\s*>").unwrap());
+static HEAD_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?is)<head\b[^>]*>.*?</head\s*>").unwrap());
+
+fn visible_html_fragment(source: &str) -> String {
+    let mut html = HEAD_RE.replace_all(source, "").to_string();
+    html = SCRIPT_RE.replace_all(&html, "").to_string();
+    html = STYLE_RE.replace_all(&html, "").to_string();
+    html = TEMPLATE_RE.replace_all(&html, "").to_string();
+    html = NOSCRIPT_RE.replace_all(&html, "").to_string();
+    html
+}
+
 pub fn html_to_markdown(source: &str) -> String {
-    let mut markdown = html2md::parse_html(source);
+    let mut markdown = html2md::parse_html(&visible_html_fragment(source));
     markdown = SETEXT_H1.replace_all(&markdown, "# $1\n").to_string();
     markdown = SETEXT_H2.replace_all(&markdown, "## $1\n").to_string();
     markdown = CLOSED_ATX.replace_all(&markdown, "$1 $2").to_string();
     while markdown.contains("\n\n\n") { markdown = markdown.replace("\n\n\n", "\n\n"); }
-    markdown.trim().to_string() + "\n"
+    markdown.trim().to_string()
 }
 
 
