@@ -1,0 +1,8 @@
+name: "ViperCapture CodeQL config"
+
+# The stealth evasions are vendored verbatim from playwright-stealth
+# (MIT, see NOTICE): they are adversarial page-context shims whose byte-exact
+# behavior is the product feature, so upstream scanner findings against them
+# are noise by construction.
+paths-ignore:
+  - assets/stealth/evasions/**

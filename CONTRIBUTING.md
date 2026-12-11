@@ -4,30 +4,30 @@ This guide covers how to set up a local development checkout and submit focused 
 
 ## Scope
 
-This repository holds the public rendering engine, JSON API, CLI, terminal menu, and local web UI. Accounts, authentication, billing, credits, and hosted infrastructure live in a separate product and are not accepted here.
+This repository holds the public rendering engine, JSON API, CLI, desktop capture studio, and local web UI. Accounts, authentication, billing, credits, and hosted infrastructure live in a separate product and are not accepted here.
 
 Open an issue to discuss large features or architectural changes before writing code. Report security vulnerabilities privately per [SECURITY.md](SECURITY.md).
 
 ## Set up the repository
 
-Install Python 3.11 or newer. [uv](https://docs.astral.sh/uv/getting-started/installation/) is the preferred package installer:
+Install Rust 1.95 or newer from [rustup.rs](https://rustup.rs):
 
 ```bash
 git clone https://github.com/YOUR_USERNAME/ViperCapture.git
 cd ViperCapture
-python launch.py
+cargo run -- serve
 ```
 
-`python launch.py` is the development startup path; end users install the `vipercapture` CLI as described in [README.md](README.md). When `uv` is on `PATH`, the launcher uses it to create `.venv` and install `requirements.txt`, then installs Chromium, Firefox, and WebKit and starts the app. Without `uv`, it falls back to `python -m venv` and `pip`. Set `VIPERCAPTURE_USE_UV=0` to force `pip`.
+`cargo run -- serve` is the development startup path; end users install the `vipercapture` CLI as described in [README.md](README.md). The first run downloads the Chromium, Firefox, and WebKit browser builds; `vipercapture install-browsers` performs that step explicitly.
 
-Manual `pip` setup also works:
+A full checkout builds the API and CLI together:
 
 ```bash
-python -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
+cargo build
+./target/debug/vipercapture install-browsers
 ```
 
-On Windows, run `.venv\Scripts\python -m pip install -r requirements.txt`.
+On Windows, run `target\debug\vipercapture.exe install-browsers`. The desktop capture studio is a separate workspace member built with `cargo build --release -p vipercapture-gui`.
 
 ## Prepare a change
 
@@ -43,32 +43,36 @@ Keep the engine's security boundaries intact: public HTTP and HTTPS targets in h
 
 | Path | Responsibility |
 | --- | --- |
-| `launch.py` | Local launcher, environment setup, `--host`/`--port` guard, and CLI dispatch |
-| `gui.py` | Full-screen `--gui` terminal capture menu, drawers, history, and keybinds |
-| `vipercapture/main.py` | FastAPI application and local web UI routes |
-| `vipercapture/capture_cli.py` | `vipercapture capture` command |
-| `vipercapture/cli_commands.py` | Companion CLI subcommands (`status`, `job`, `schedule`, `verify`, `admin`, and others) |
-| `vipercapture/cli_config.py` | `~/.vipercapture/config.toml` defaults and version helpers |
-| `vipercapture/render_contract.py` | Request schema and validation |
-| `vipercapture/render_engine.py` | Playwright rendering and network controls |
-| `vipercapture/render_errors.py` | Stable API error envelopes |
-| `vipercapture/async_jobs.py` | Provider-neutral queue contracts and worker lifecycle |
-| `vipercapture/async_job_providers.py` | Bundled SQLite and filesystem adapters |
-| `templates/` and `static/` | Local browser interface |
+| `src/main.rs` | Binary entry point and CLI dispatch |
+| `src/server.rs` | HTTP API routes, middleware, and the local web UI |
+| `src/cli.rs` | `vipercapture` companion subcommands (`capture`, `jobs`, `schedules`, `admin`, and others) |
+| `src/contract.rs` | Request schema and validation |
+| `src/engine.rs` | Browser rendering pipeline and network controls |
+| `src/net_policy.rs` | Hosted-mode network policy: address classification, origin validation, DNS resolution |
+| `src/error.rs` | Stable API error envelopes |
+| `src/async_jobs.rs` | Durable queue, worker lifecycle, webhook delivery, and encryption |
+| `src/control_plane.rs` | Projects, API keys, quotas, leases, and encrypted profiles |
+| `src/schedules.rs` | Cron schedules |
+| `gui/` | `vipercapture-gui` desktop capture studio |
+| `frontend/` | Web UI source, built with npm and embedded in the binary |
+| `templates/` and `static/` | Server-rendered pages and assets |
+| `tests/` | Rust integration and parity tests |
 
 ## Check a change
 
-Lint and build the frontend, run the CLI and GUI unit tests, and run the cross-browser smoke check before opening a pull request:
+Format, lint, test, build the frontend, and run the cross-browser smoke check before opening a pull request:
 
 ```bash
+cargo fmt --check
+cargo clippy -p vipercapture --all-targets -- -D clippy::correctness
+cargo test
 npm ci --prefix frontend
 npm run lint --prefix frontend
 npm run build --prefix frontend
-.venv/bin/python -m unittest tests.test_launch_installer tests.test_capture_cli tests.test_cli_commands tests.test_gui
-.venv/bin/python -m playwright install --with-deps chromium firefox webkit
-.venv/bin/python scripts/smoke.py
+./target/debug/vipercapture install-browsers
+python3 scripts/smoke.py
 ```
 
-On macOS, omit `--with-deps`. On Windows, use `.venv\Scripts\python`, omit `--with-deps`, and run the same Playwright and smoke commands. Keep checks deterministic and avoid depending on live third-party sites.
+The smoke check spawns a throwaway server from `target/debug` on a random port; pass `--base-url` to run it against a server you already have up. On Windows, run the same commands from a shell with Cargo and Python on `PATH`. Keep checks deterministic and avoid depending on live third-party sites.
 
 By submitting a contribution, you agree to license it under the repository's [MIT License](LICENSE).

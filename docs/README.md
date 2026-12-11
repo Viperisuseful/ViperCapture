@@ -5,7 +5,7 @@
 - [Full feature list](features.md)
 - [Self-hosting and local setup](self-hosting.md)
 - [API and workflows](api.md)
-- [Async jobs and queue providers](async-jobs.md)
+- [Async jobs and storage](async-jobs.md)
 - [Projects, API keys, and observability](platform.md)
 
 ## Deploying and securing

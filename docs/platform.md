@@ -9,16 +9,16 @@ Set two separate random secrets of at least 32 bytes each:
 - **`VIPERCAPTURE_ADMIN_TOKEN`.** Authenticates administrator calls.
 - **`VIPERCAPTURE_CONTROL_SECRET`.** Encrypts stored browser profiles and keys API-token digests so rotating the admin token does not invalidate stored state.
 
-Once both are set, every `/v1`, `/take`, and `/compat` request requires either the admin token or a project API key. Create a project and its first key:
+Once both are set, every `/v1`, `/take`, and `/compat` request requires either the admin token or a project API key. Set `VIPERCAPTURE_CONTROL_DATABASE` to override the default SQLite path (`.vipercapture/control.sqlite3`). Create a project and its first key (use port `8000` if running via Docker):
 
 ```bash
 curl -H "Authorization: Bearer $VIPERCAPTURE_ADMIN_TOKEN" \
   -H 'Content-Type: application/json' -d '{"name":"ci","requests_per_minute":120,"concurrency":4}' \
-  http://127.0.0.1:8000/v1/admin/projects
+  http://127.0.0.1:8787/v1/admin/projects
 
 curl -H "Authorization: Bearer $VIPERCAPTURE_ADMIN_TOKEN" \
   -H 'Content-Type: application/json' -d '{"name":"github-actions"}' \
-  http://127.0.0.1:8000/v1/admin/projects/PROJECT_ID/keys
+  http://127.0.0.1:8787/v1/admin/projects/PROJECT_ID/keys
 ```
 
 ViperCapture returns raw API keys once and stores only server-keyed digests. You can scope each key to any subset of `render`, `jobs`, `schedules`, `profiles`, and `baselines`. Jobs, schedules, profiles, and baselines belong to the project that created them. ViperCapture encrypts profile storage state with AES-GCM at rest and issues unguessable IDs that callers pass as `profile_id` on render requests.
@@ -34,21 +34,19 @@ The control database records RPM events and active-render leases transactionally
 - **Deterministic captures.** `deterministic.enabled` fixes `Date`, `Math.random`, Web Crypto random values and UUIDs, and the browser performance clock. It also waits for fonts and combines with animation stabilization.
 - **Full-page slices.** `slices` returns a ZIP of bounded-height sections covering a full page.
 - **Diagnostic bundles.** Bundles can include a redacted HAR 1.2 log, a redacted Playwright trace, and WARC files. The HAR log records HTTP versions from Chromium CDP or Resource Timing, allowlisted headers, MIME types, and timings, while omitting query strings, matrix and path parameters, cookies, credentials, and bodies. Firefox and WebKit HTTPS entries stay `unknown` without Resource Timing.
-- **Signed certification.** `certification.enabled` adds an Ed25519-signed manifest when `VIPERCAPTURE_CERTIFICATION_SECRET` is at least 32 bytes. Run `vipercapture verify <bundle>` to verify the Ed25519 signature, SHA-256 digests, and canonical manifest of a `--certify` ZIP bundle using `--public-key` or `/v1/certification/public-key`. Certification proves bundle integrity and does not make a legal-admissibility claim on its own.
+- **Signed certification.** `certification.enabled` adds an Ed25519-signed manifest to the returned ZIP bundle when `VIPERCAPTURE_CERTIFICATION_SECRET` is at least 32 bytes. Fetch the corresponding public key from `GET /v1/certification/public-key` to verify the manifest signature and SHA-256 file digests independently. Certification proves bundle integrity and does not make a legal-admissibility claim on its own.
 
-## Configure distributed roles and observability
+## Configure process roles and observability
 
 | `VIPERCAPTURE_ROLE` | Behavior |
 | --- | --- |
-| `all` (default) | Runs the API, local or external stores, and render workers in one process |
-| `api` | Serves API routes and starts queue providers without running render consumers |
-| `worker` | Consumes queued jobs and rejects public render traffic |
+| `all` (default) | Runs the API, SQLite stores, and render workers in one process |
+| `api` | Serves API routes without starting background job render workers (`async_workers=0`) |
+| `worker` | Consumes queued jobs and rejects public render traffic (keeping `/v1/admin/*`, `/health`, `/ready`, and `/metrics`) |
 
-Split `api` and `worker` deployments require a shared `VIPERCAPTURE_JOB_STORE_FACTORY`, shared artifact storage (S3-compatible bucket or `VIPERCAPTURE_ARTIFACT_STORE_FACTORY`), and `VIPERCAPTURE_JOB_SECRET`. ViperCapture refuses to start split roles against local SQLite or local files.
+Single-process `all` is the standard deployment mode. If you run separate `api` and `worker` processes on the same host, point both at the same `VIPERCAPTURE_DATA_DIR`, set the same `VIPERCAPTURE_JOB_SECRET`, and configure S3-compatible artifact storage (`VIPERCAPTURE_S3_BUCKET`) if artifacts must be served across processes.
 
-The bundled SQLite control plane supports only `role=all`, so split deployments must enforce shared authentication and quotas at their gateway. Running schedules in split mode requires a shared `VIPERCAPTURE_SCHEDULE_STORE_FACTORY`; otherwise disable schedules explicitly. A shared schedule store's paginated `list` method must accept `project_id` and filter inside indexed storage instead of scanning other tenants' rows. While `role=all` recovers its own interrupted claims on restart, split workers require an external job store with lease-based `recover_stale()` so replicas recover only expired claims and never steal live work.
-
-`GET /metrics` exports Prometheus metrics. When the control plane is on, `/metrics` requires the administrator Bearer token unless you set `VIPERCAPTURE_METRICS_PUBLIC=1`. The public deployment example blocks `/metrics` at the gateway while letting Prometheus scrape the internal listener. `GET /health` and `GET /ready` stay public, and `/v1/admin/status` returns authenticated operator state. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export batched OpenTelemetry traces for FastAPI.
+`GET /metrics` exports Prometheus metrics. When the control plane is on, `/metrics` requires the administrator Bearer token unless you set `VIPERCAPTURE_METRICS_PUBLIC=1`. The public deployment example blocks `/metrics` at the gateway while letting Prometheus scrape the internal listener. `GET /health` and `GET /ready` stay public, and `/v1/admin/status` returns authenticated operator state. Structured logs use Rust's `tracing` subscriber and can be filtered with `RUST_LOG` (for example, `RUST_LOG=info` or `RUST_LOG=vipercapture=debug`).
 
 ## Use integrations
 
@@ -60,26 +58,20 @@ Per-request proxies under `network.proxy` (HTTP, HTTPS, SOCKS4, or SOCKS5) are o
 
 ViperCapture applies request-aware stealth scripts to each isolated context by default on standard Playwright to align language, platform, and user-agent signals with the request. These are balanced defaults, not a guarantee against bot detection. Callers can pass `stealth: false` for debugging or compatibility checks. For Patchright and harder Turnstile handling, use [ViperCapture Stealth](https://github.com/Viperisuseful/ViperCapture-Stealth) (`0.1.0-beta`), which is not a universal Cloudflare bypass; see its README for setup.
 
-ViperCapture detects CAPTCHA and bot challenges without solving or bypassing them. To connect an operator-approved internal or third-party handler, set `VIPERCAPTURE_CAPTCHA_HANDLER_FACTORY=package.module:create_handler`. ViperCapture calls the factory once at startup and expects an async callable with this signature:
+ViperCapture detects CAPTCHA and bot challenges without solving or bypassing them. To connect an operator-approved internal or third-party handler, set `VIPERCAPTURE_CAPTCHA_HANDLER_COMMAND` to an executable command (split on whitespace into program and arguments):
 
-```python
-async def handler(page, challenge, solver_name, timeout_ms) -> bool:
-    # Dispatch to the operator's integration. Return True only after the page
-    # is ready for ViperCapture to re-check it.
-    return False
-
-def create_handler():
-    return handler
+```bash
+VIPERCAPTURE_CAPTCHA_HANDLER_COMMAND="/usr/local/bin/my-captcha-handler --mode internal"
 ```
 
-Callers opt in per request with `"captcha":{"action":"external","solver":"operator-alias","timeout_ms":120000}`. `solver` is a non-secret routing label, never a provider credential. Keep handler credentials inside the operator integration and out of render requests, cookies, headers, and profiles. ViperCapture invokes only the configured callable, enforces the timeout, re-runs challenge detection, and fails the render if the challenge persists. No provider integration, credentials, solver, or challenge-bypass code ships with this repository.
+Callers opt in per request with `"captcha":{"action":"external","solver":"operator-alias","timeout_ms":120000}`. `solver` is a non-secret routing label, never a provider credential. Keep handler credentials inside the operator integration and out of render requests, cookies, headers, and profiles. When a blocking challenge is detected, ViperCapture spawns the configured command, writes the detected challenge JSON object to its `stdin`, enforces `timeout_ms` (killing the child on timeout and returning HTTP 504 `captcha_handler_timeout`), and expects exit code `0` once the challenge is cleared. ViperCapture then re-runs challenge detection and fails the render with HTTP 409 `captcha_handler_failed` if the challenge persists (or HTTP 503 `captcha_handler_unavailable` if no command is configured). No provider integration, credentials, solver, or challenge-bypass code ships with this repository.
 
 Callers can instead finish an authorized access flow independently and submit a fresh render with short-lived, target-scoped session state as described in [site access](site-access.md). That flow does not invoke the operator handler. Neither path relaxes same-origin header routing, hosted target-domain checks for `network.cookies`, public-address and redirect validation in hosted mode, or egress policy. Because imported profiles are not target-filtered and self-host mode permits internal targets, use dedicated target-scoped profiles and block private and metadata networks at the egress layer.
 
 ## Related
 
 - [API and workflows](api.md)
-- [Async jobs and queue providers](async-jobs.md)
+- [Async jobs and storage](async-jobs.md)
 - [Self-hosting and local setup](self-hosting.md)
 - [Authorizing ViperCapture through Cloudflare or a WAF](site-access.md)
 - [Public API deployment example](../deploy/public-api/README.md)

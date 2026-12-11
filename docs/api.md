@@ -1,10 +1,10 @@
 # API guide
 
-The ViperCapture API rejects unknown request fields and requires every render request to provide exactly one of `url`, `html`, or `markdown`. `RenderRequest` in `vipercapture/render_contract.py` defines the schema, and a running server serves the interactive OpenAPI reference at `/docs`.
+The ViperCapture API rejects unknown request fields and requires every render request to provide exactly one of `url`, `html`, or `markdown`. `RenderRequest` in `src/contract.rs` defines the schema, and a running server serves the OpenAPI schema at `/openapi.json`. The examples below target a local `vipercapture serve` instance at `http://127.0.0.1:8787` (the Docker image listens on port `8000`).
 
-`vipercapture capture` sends this contract from the shell. Run `vipercapture capture --help` to see the flag for each major field, including `--from-json`, `--preset`, `--cookie-file`, `--js-file`, `--action-wait-text`, `--urls-file`, `--output-dir`, `--output-template`, `--retries`, `--retry-delay-ms`, `--async --no-wait`, `--open`, `--copy`, `--stop-server`, and `--certify`. Defaults can live in `~/.vipercapture/config.toml` (pass `--no-config` to `capture` to ignore it).
+`vipercapture capture` sends this contract from the shell. Run `vipercapture capture --help` to see the flag for each supported field, including `--from-json`, `--preset`, `--html`/`--html-file`, `--markdown`/`--markdown-file`, `--format`, `--engine`, `--viewport`, `--scale`, `--device`, `--selector`, `--clip`, `--wait`, `--wait-text`, `--css`/`--css-file`, `--header`, `--cookie`, `--proxy`, `--consent`, `--diagnostics`, `--click`, and `--js` (plus global `--server` and `--api-key`).
 
-Companion CLI subcommands cover the rest of the API: `version` (`--version`, `-V`), `status`, `logs`, `gpu`, `preset`, `diff`, `baseline`, `bulk`, `job`, `schedule`, `profile`, `sign`, `verify`, `admin`, and `completion`. See [self-hosting](self-hosting.md#local-commands) for the full command reference.
+Companion CLI subcommands cover the rest of the workflow: `serve`, `install-browsers`, `jobs`, `schedules`, `profiles`, `baselines`, `preset`, `admin`, `gui`, and `kill` (plus `--version` / `-V`). See [self-hosting](self-hosting.md#local-commands) for the full command reference.
 
 ## Outputs
 
@@ -19,7 +19,7 @@ Companion CLI subcommands cover the rest of the API: `version` (`--version`, `-V
 
 ### Engines, profiles, and caching
 
-Set `engine` to `chromium` (default), `firefox`, or `webkit`. Each request runs in a fresh isolated browser context. Chromium starts in a managed pool; Firefox and WebKit start on first request. PDF output and `image.optimize_for_speed` require Chromium, and unsupported engine combinations fail validation instead of switching engines silently. On Firefox and WebKit, ViperCapture captures lossless frames and converts WebP and AVIF through the bounded image pipeline.
+Set `engine` to `chromium` (default), `firefox`, or `webkit`. Each request runs in a fresh isolated browser context. All three engines warm in the background at startup (Chromium up to `VIPERCAPTURE_BROWSER_POOL_SIZE`, Firefox and WebKit one instance each) and relaunch on demand if disconnected. PDF output and `image.optimize_for_speed` require Chromium, and unsupported engine combinations fail validation instead of switching engines silently. On Firefox and WebKit, ViperCapture captures lossless frames and converts WebP and AVIF through the bounded image pipeline.
 
 `profile` selects speed or completeness defaults:
 
@@ -76,7 +76,7 @@ PDF output supports A0 to A6, Legal, Letter, and Tabloid paper sizes, optional p
 
 Full-page GIF and WebM renders pan from the top to the bottom of the prepared document over `video.duration_ms`. Set `video.transparent_background: true` to preserve transparent page and side padding; opaque video uses black padding. MP4 does not support transparency. With `full_page: false`, video records the live viewport, and `video.scroll` adds optional stepped scrolling.
 
-`video.fps` accepts 1 to 60 FPS (default 60), and `video.bitrate_mbps` accepts 1 to 100 Mbps (default 20) for WebM and MP4. GIF uses the requested frame rate and viewport dimensions with a generated color palette. ViperCapture trims WebM setup and navigation frames with Playwright's FFmpeg runtime, and `duration_ms` reports the verified encoded duration rather than echoing the request value.
+`video.fps` accepts 1 to 60 FPS (default 60), and `video.bitrate_mbps` accepts 1 to 100 Mbps (default 20) for WebM and MP4. GIF uses the requested frame rate and viewport dimensions with a generated color palette. ViperCapture trims WebM setup and navigation frames with FFmpeg (`ffmpeg` on `PATH` or `VIPERCAPTURE_FFMPEG`), and `duration_ms` reports the verified encoded duration rather than echoing the request value.
 
 When GPU mode is enabled, ViperCapture probes FFmpeg's NVIDIA, AMD, Intel, Apple, Windows Media Foundation, and Linux VA-API encoders with the installed driver before selecting one. Hardware encoding honors the requested bitrate and falls back to software encoding if the probe or encode fails. Transparent WebM and GIF stay software-encoded because portable hardware alpha-video and GIF encoders are unavailable.
 
@@ -133,7 +133,7 @@ Import a file through stdin so secrets stay off the command line, then pass the 
 
 ```bash
 jq -Rs '{format:"auto", content:.}' browser-cookies.txt |
-  curl --fail-with-body http://127.0.0.1:8000/v1/profiles/import \
+  curl --fail-with-body http://127.0.0.1:8787/v1/profiles/import \
     -H "Authorization: Bearer $VIPERCAPTURE_API_KEY" \
     -H 'Content-Type: application/json' --data-binary @-
 ```
@@ -171,7 +171,7 @@ Supported action types are `click`, `hover`, `fill`, `press`, `select`, `scroll`
 `X-Request-Id` is a correlation ID for logs and support. ViperCapture preserves a valid caller value or generates one, and reusing it never deduplicates jobs. `POST /v1/jobs` returns HTTP 202 with a `Location` header. Send a stable `Idempotency-Key` to make creation retries safe:
 
 ```bash
-curl -X POST http://127.0.0.1:8000/v1/jobs \
+curl -X POST http://127.0.0.1:8787/v1/jobs \
   -H "Authorization: Bearer $VIPERCAPTURE_API_KEY" \
   -H "Idempotency-Key: homepage-2026-08-12" \
   -H 'Content-Type: application/json' \
@@ -234,7 +234,7 @@ Schedules accept five-field cron expressions. ViperCapture calculates the next r
 Set a random secret of at least 32 bytes in `VIPERCAPTURE_SIGNING_SECRET` and a separate token in `VIPERCAPTURE_SIGNING_ADMIN_TOKEN`, then mint a link:
 
 ```bash
-curl http://127.0.0.1:8000/v1/signed-url?ttl_seconds=3600 \
+curl http://127.0.0.1:8787/v1/signed-url?ttl_seconds=3600 \
   -H "Authorization: Bearer $VIPERCAPTURE_SIGNING_ADMIN_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"url":"https://example.com","full_page":false}'
@@ -261,15 +261,15 @@ Callbacks carry a stable event ID, never follow redirects, and retry bounded tra
 
 ## Configure S3-compatible storage
 
-Set `VIPERCAPTURE_S3_BUCKET` to enable S3-compatible artifact storage. Optional variables:
+Set `VIPERCAPTURE_S3_BUCKET`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY` to enable S3-compatible artifact storage. Optional variables:
 
 | Variable | Purpose |
 | --- | --- |
 | `VIPERCAPTURE_S3_ENDPOINT_URL` | Endpoint URL for Cloudflare R2, MinIO, Backblaze B2, or another compatible store |
-| `VIPERCAPTURE_S3_REGION` | Provider region; defaults to `us-east-1` |
+| `VIPERCAPTURE_S3_REGION` | Provider region; falls back to `AWS_REGION`, `AWS_DEFAULT_REGION`, or `us-east-1` |
 | `VIPERCAPTURE_S3_ADDRESSING_STYLE` | `auto`, `virtual`, or `path` |
-| `VIPERCAPTURE_S3_PREFIX` | Object key prefix |
-| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Standard AWS SDK credentials |
+| `VIPERCAPTURE_S3_PREFIX` | Object key prefix (default `vipercapture`) |
+| `AWS_SESSION_TOKEN` | Optional temporary session token |
 
 The adapter writes exclusive, unguessable object keys with ViperCapture owner and expiry metadata. Maintenance deletes only objects that match both the expected prefix and UUID key shape and the owner marker, so unrelated objects in a shared bucket are left untouched. Configure a bucket lifecycle rule as well so objects expire even if application maintenance does not run.
 
@@ -278,7 +278,7 @@ The adapter writes exclusive, unguessable object keys with ViperCapture owner an
 Upload a baseline and current image to `POST /v1/diff`:
 
 ```bash
-curl http://127.0.0.1:8000/v1/diff \
+curl http://127.0.0.1:8787/v1/diff \
   -F baseline=@baseline.png -F current=@current.png \
   -F pixel_threshold=8 -F max_difference_ratio=0.001 \
   --output visual-diff.zip
@@ -304,7 +304,7 @@ Both images must share the same dimensions, stay at or under 20 MiB each, and ex
 ## Related
 
 - [Self-hosting and local setup](self-hosting.md)
-- [Async jobs and queue providers](async-jobs.md)
+- [Async jobs and storage](async-jobs.md)
 - [Projects, API keys, and observability](platform.md)
 - [Authorizing ViperCapture through Cloudflare or a WAF](site-access.md)
 - [ScreenshotOne and Urlbox compatibility matrix](compatibility.md)

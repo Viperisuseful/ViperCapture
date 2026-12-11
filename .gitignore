@@ -38,3 +38,6 @@ ehthumbs.db
 *.swp
 *.swo
 *~
+
+# Rust
+target/
