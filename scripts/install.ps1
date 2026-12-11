@@ -44,5 +44,5 @@
     & (Join-Path $BinDir "vipercapture.exe") install-browsers
 
     Info "installed: $BinDir\vipercapture.exe"
-    Info "try: vipercapture capture --url https://example.com --output png > capture.png"
+    Info "try: vipercapture capture https://example.com --output capture.png"
 }

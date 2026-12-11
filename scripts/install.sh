@@ -4,10 +4,9 @@
 # Linux and macOS:
 #   curl -fsSL https://raw.githubusercontent.com/Viperisuseful/ViperCapture/master/scripts/install.sh | bash
 #
-# ViperCapture is a Rust application. The installer prefers a prebuilt
-# release binary and falls back to building from source with Cargo.
-# VIPERCAPTURE_REF selects a git ref. VIPERCAPTURE_SOURCE installs a local
-# checkout instead.
+# ViperCapture is a Rust application. The installer builds the binary from
+# source with Cargo. VIPERCAPTURE_REF selects a git ref. VIPERCAPTURE_SOURCE
+# installs a local checkout instead.
 set -euo pipefail
 
 ref="${VIPERCAPTURE_REF:-master}"
@@ -39,4 +38,4 @@ info "installing browser binaries"
 "$bin_dir/vipercapture" install-browsers || info "browser installation deferred; run 'vipercapture install-browsers' before first use"
 
 info "installed: $bin_dir/vipercapture"
-info "try: vipercapture capture --url https://example.com --output png > capture.png"
+info "try: vipercapture capture https://example.com --output capture.png"

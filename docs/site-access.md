@@ -8,10 +8,10 @@ This repository uses standard Playwright and does not claim a Cloudflare bypass.
 
 Set up a dedicated preview hostname or path and require a long, random, revocable request header. Match both that header and the fixed outbound IP address of your ViperCapture deployment. Skip only the specific security rule that blocks the capture, and leave logging and all other protections enabled.
 
-Send an origin-scoped header with your render request:
+Send an origin-scoped header with your render request (use port `8000` if running via Docker):
 
 ```bash
-curl http://127.0.0.1:8000/v1/render \
+curl http://127.0.0.1:8787/v1/render \
   -H 'Content-Type: application/json' \
   -d '{
     "url": "https://www.example.com/capture-preview/report",
