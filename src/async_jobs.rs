@@ -198,25 +198,70 @@ impl PayloadCipher {
             let _ = std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700));
         }
         let path = data_dir.join("async-jobs.key");
+        // Key derivation mirrors Python exactly: the file holds raw key
+        // material (at least 32 bytes) and the cipher key is
+        // sha256(PAYLOAD_VERSION + material), so a data directory upgrades
+        // in place without losing queued jobs or pending webhooks.
         let material = match std::fs::read(&path) {
-            Ok(bytes) if bytes.len() == 32 => bytes,
-            Ok(_) => {
-                return Err(RenderError::internal(
-                    "async job key must contain exactly 32 bytes",
-                ));
-            }
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let mut key = [0u8; 32];
-                rand::rng().fill_bytes(&mut key);
-                std::fs::write(&path, key).map_err(|e| {
-                    RenderError::internal(format!("async job key could not be written: {e}"))
-                })?;
+                let mut fresh = [0u8; 32];
+                rand::rng().fill_bytes(&mut fresh);
+                // Atomic creation: two processes starting together must not
+                // end up with different keys. Write a temporary file, then
+                // hard-link it into place; the loser of the link race reads
+                // the winner's material.
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let temporary =
+                        data_dir.join(format!(".async-jobs.key.{}.tmp", Uuid::new_v4()));
+                    let written = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&temporary)
+                        .and_then(|mut file| {
+                            use std::io::Write;
+                            file.write_all(&fresh)?;
+                            file.sync_all()
+                        });
+                    if let Err(error) = written {
+                        return Err(RenderError::internal(format!(
+                            "async job key could not be written: {error}"
+                        )));
+                    }
+                    match std::fs::hard_link(&temporary, &path) {
+                        Ok(()) => {
+                            let _ = std::fs::remove_file(&temporary);
+                            fresh.to_vec()
+                        }
+                        Err(_) if path.exists() => {
+                            // Lost the race: adopt the winner's key.
+                            let _ = std::fs::remove_file(&temporary);
+                            std::fs::read(&path).map_err(|e| {
+                                RenderError::internal(format!(
+                                    "async job key could not be read: {e}"
+                                ))
+                            })?
+                        }
+                        Err(error) => {
+                            let _ = std::fs::remove_file(&temporary);
+                            return Err(RenderError::internal(format!(
+                                "async job key could not be written: {error}"
+                            )));
+                        }
+                    }
                 }
-                key.to_vec()
+                #[cfg(not(unix))]
+                {
+                    std::fs::write(&path, fresh).map_err(|e| {
+                        RenderError::internal(format!(
+                            "async job key could not be written: {e}"
+                        ))
+                    })?;
+                    fresh.to_vec()
+                }
             }
             Err(error) => {
                 return Err(RenderError::internal(format!(
@@ -224,8 +269,14 @@ impl PayloadCipher {
                 )));
             }
         };
+        if material.len() < 32 {
+            return Err(RenderError::internal(
+                "async job key must contain at least 32 bytes",
+            ));
+        }
+        let digest = Sha256::digest([PAYLOAD_VERSION, &material].concat());
         let mut key = [0u8; 32];
-        key.copy_from_slice(&material);
+        key.copy_from_slice(&digest);
         Ok(Self { key })
     }
     fn cipher(&self) -> Aes256Gcm {
@@ -351,6 +402,7 @@ pub struct AsyncJobInner {
     pub artifacts: ArtifactBackend,
     db: Mutex<Connection>,
     notify: Notify,
+    last_maintain: Mutex<std::time::Instant>,
 }
 
 fn open_database(path: &std::path::Path) -> RenderResult<Connection> {
@@ -511,6 +563,9 @@ impl AsyncJobService {
                 artifacts,
                 db: Mutex::new(connection),
                 notify: Notify::new(),
+                last_maintain: Mutex::new(
+                    std::time::Instant::now() - std::time::Duration::from_secs(3600),
+                ),
             }),
         };
         service.requeue_running().await?;
@@ -622,6 +677,19 @@ impl AsyncJobService {
             Err(rusqlite::Error::SqliteFailure(error, _))
                 if error.code == rusqlite::ErrorCode::ConstraintViolation =>
             {
+                // Two concurrent submits with the same key race the unique
+                // constraint; the loser still gets the original job when the
+                // payloads are identical, and the 409 only when they differ.
+                if let Ok(Some(existing)) = self
+                    .existing(
+                        payload,
+                        idempotency_key,
+                        job.request_fingerprint.clone(),
+                    )
+                    .await
+                {
+                    return Ok(existing);
+                }
                 Err(RenderError::new(
                     "idempotency_key_conflict",
                     "The Idempotency-Key was already used for a different request.",
@@ -810,7 +878,7 @@ impl AsyncJobService {
                     false,
                 )),
                 Some("queued") => {
-                    db.execute("UPDATE jobs SET status='cancelled',payload=NULL,completed_at=?2 WHERE id=?1 AND status='queued'",params![job_id,time_text(now())]).map_err(|e|RenderError::internal(format!("job cancellation failed: {e}")))?;
+                    db.execute("UPDATE jobs SET status='cancelled',payload=NULL,completed_at=?2,error_code='job_cancelled',error_message='The queued job was cancelled.',error_retryable=0,webhook_event_status=CASE WHEN webhook_payload IS NOT NULL THEN 'cancelled' ELSE webhook_event_status END,webhook_attempt_count=CASE WHEN webhook_payload IS NOT NULL THEN 0 ELSE webhook_attempt_count END,webhook_available_at=CASE WHEN webhook_payload IS NOT NULL THEN ?2 ELSE webhook_available_at END WHERE id=?1 AND status='queued'",params![job_id,time_text(now())]).map_err(|e|RenderError::internal(format!("job cancellation failed: {e}")))?;
                     Ok(Some(()))
                 }
                 Some(_) => Ok(Some(())),
@@ -826,15 +894,29 @@ impl AsyncJobService {
     async fn requeue_running(&self) -> RenderResult<()> {
         let db = self.inner.db.lock().await;
         db.execute("UPDATE jobs SET status='queued',started_at=NULL,available_at=?1 WHERE status='running' AND attempt_count<?2",params![time_text(now()),self.inner.settings.max_attempts as i64]).ok();
-        db.execute("UPDATE jobs SET status='expired',payload=NULL,completed_at=?1,error_code='job_queue_expired',error_message='The interrupted job expired.',error_retryable=0 WHERE status='running' AND attempt_count>=?2",params![time_text(now()),self.inner.settings.max_attempts as i64]).ok();
+        db.execute("UPDATE jobs SET status='expired',payload=NULL,completed_at=?1,error_code='job_queue_expired',error_message='The interrupted job expired.',error_retryable=0,webhook_event_status=CASE WHEN webhook_payload IS NOT NULL THEN 'failed' ELSE webhook_event_status END,webhook_attempt_count=CASE WHEN webhook_payload IS NOT NULL THEN 0 ELSE webhook_attempt_count END,webhook_available_at=CASE WHEN webhook_payload IS NOT NULL THEN ?1 ELSE webhook_available_at END WHERE status='running' AND attempt_count>=?2",params![time_text(now()),self.inner.settings.max_attempts as i64]).ok();
         Ok(())
     }
 
     pub async fn maintain(&self) {
+        // Runs on every job API call, so it is throttled to one pass per poll
+        // interval. S3 maintenance in particular is a ListObjectsV2 plus up to
+        // 25 HEADs — during an S3 brownout every status read would otherwise
+        // stall behind it.
+        {
+            let mut last = self.inner.last_maintain.lock().await;
+            let instant = std::time::Instant::now();
+            if instant.duration_since(*last)
+                < std::time::Duration::from_secs_f64(self.inner.settings.poll_seconds)
+            {
+                return;
+            }
+            *last = instant;
+        }
         let artifact_keys = {
             let db = self.inner.db.lock().await;
             let now_text = time_text(now());
-            db.execute("UPDATE jobs SET status='expired',payload=NULL,completed_at=?1,error_code='job_queue_expired',error_message='The job expired before a worker could start it.',error_retryable=0 WHERE status='queued' AND queue_expires_at<=?1",params![now_text]).ok();
+            db.execute("UPDATE jobs SET status='expired',payload=NULL,completed_at=?1,error_code='job_queue_expired',error_message='The job expired before a worker could start it.',error_retryable=1,webhook_event_status=CASE WHEN webhook_payload IS NOT NULL THEN 'failed' ELSE webhook_event_status END,webhook_attempt_count=CASE WHEN webhook_payload IS NOT NULL THEN 0 ELSE webhook_attempt_count END,webhook_available_at=CASE WHEN webhook_payload IS NOT NULL THEN ?1 ELSE webhook_available_at END WHERE status='queued' AND queue_expires_at<=?1",params![now_text]).ok();
             let keys:Vec<String>=db.prepare("SELECT artifact_key FROM jobs WHERE status='succeeded' AND result_expires_at IS NOT NULL AND result_expires_at<=?1").and_then(|mut st|{
                 let rows=st.query_map(params![now_text],|r|r.get(0))?;
                 Ok(rows.flatten().collect())
@@ -1004,6 +1086,20 @@ impl AsyncJobService {
                 }
             }
             Err(error) => {
+                // JobDeferred semantics: concurrency saturation and a browser
+                // that is still starting are queue conditions, not attempt
+                // failures — the job goes back without spending an attempt.
+                if matches!(error.code.as_str(), "job_deferred" | "browser_unavailable")
+                    && now() < job.queue_expires_at
+                {
+                    let delay = if error.code == "browser_unavailable" { 5 } else { 1 };
+                    let available = now() + Duration::seconds(delay);
+                    let db = self.inner.db.lock().await;
+                    db.execute("UPDATE jobs SET status='queued',started_at=NULL,available_at=?2,attempt_count=MAX(attempt_count-1,0) WHERE id=?1 AND status='running' AND attempt_count=?3",params![job.id,time_text(available),job.attempt_count as i64]).ok();
+                    drop(db);
+                    self.inner.notify.notify_waiters();
+                    return;
+                }
                 if error.retryable
                     && job.attempt_count < self.inner.settings.max_attempts
                     && now() < job.queue_expires_at
@@ -1170,6 +1266,24 @@ impl AsyncJobService {
         allow_private: bool,
     ) {
         let Some(url) = self.inner.cipher.decrypt_webhook(job) else {
+            // An undecryptable payload can never become deliverable — keeping
+            // the row would reselect it on every poll and starve valid
+            // webhooks behind it. Python drops it from the outbox the same way.
+            let db = self.inner.db.lock().await;
+            db.execute(
+                "UPDATE jobs SET webhook_payload=NULL,webhook_event_status=NULL WHERE id=?1",
+                params![job.id],
+            )
+            .ok();
+            drop(db);
+            self.record_log(
+                &job.id,
+                "error",
+                "webhook.failed",
+                "Webhook payload invalid.",
+                job.attempt_count,
+            )
+            .await;
             return;
         };
         let mut document = public_job_document(job);
@@ -1291,55 +1405,44 @@ async fn post_webhook_pinned(
     if !matches!(scheme.as_str(), "http" | "https") || parsed.host_str().is_none() {
         return Err(WebhookPostError::Validation);
     }
-    let host = parsed
-        .host_str()
-        .unwrap_or_default()
-        .trim_end_matches('.')
+    // The DNS pin key must be exactly what reqwest looks up at connect time:
+    // the URL host unchanged — lowercase, trailing dot and IPv6 brackets
+    // intact. Trimming or normalizing it here reopens the rebinding gap the
+    // pin exists to close. Resolution strips the IPv6 brackets only because
+    // `lookup_host` rejects them.
+    let pin_host = parsed.host_str().unwrap_or_default().to_string();
+    let lookup = pin_host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(&pin_host)
         .to_string();
     let port = parsed.port_or_known_default().unwrap_or(80);
-    let resolved = tokio::net::lookup_host((host.as_str(), port)).await;
+    let resolved = tokio::net::lookup_host((lookup.as_str(), port)).await;
     let addrs: Vec<std::net::SocketAddr> = match resolved {
         Ok(iter) => iter.collect(),
         Err(_) => Vec::new(),
     };
-    let public = |ip: std::net::IpAddr| -> bool {
-        match ip {
-            std::net::IpAddr::V4(v) => {
-                let o = v.octets();
-                !(o[0] == 0
-                    || o[0] == 10
-                    || o[0] == 127
-                    || (o[0] == 169 && o[1] == 254)
-                    || (o[0] == 172 && (16..=31).contains(&o[1]))
-                    || (o[0] == 192 && o[1] == 168)
-                    || o[0] >= 224
-                    || (o[0] == 100 && (64..=127).contains(&o[1]))
-                    || (o[0] == 192 && o[1] == 0)
-                    || (o[0] == 198 && (18..=19).contains(&o[1]))
-                    || (o[0] == 198 && o[1] == 51 && o[2] == 100)
-                    || (o[0] == 203 && o[1] == 0 && o[2] == 113))
-            }
-            std::net::IpAddr::V6(v) => {
-                let seg = v.segments();
-                !(v.is_unspecified()
-                    || v.is_loopback()
-                    || v.is_multicast()
-                    || (seg[0] & 0xff00) == 0xfe00
-                    || (seg[0] & 0xffc0) == 0xfe80
-                    || seg[0] == 0x2001 && seg[1] == 0x0db8)
-            }
-        }
-    };
-    if addrs.is_empty() || (!allow_private && !addrs.iter().all(|addr| public(addr.ip()))) {
+    if addrs.is_empty()
+        || (!allow_private
+            && !addrs
+                .iter()
+                .all(|addr| crate::net_policy::ip_is_public(addr.ip())))
+    {
         return Err(WebhookPostError::Validation);
     }
-    let client = reqwest::Client::builder()
+    let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(&host, &addrs)
+        .resolve_to_addrs(&pin_host, &addrs)
         .no_proxy()
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    {
+        Ok(client) => client,
+        // Never fall back to an unpinned client: a client built without the
+        // resolve override would follow the system resolver and undo the
+        // validation above.
+        Err(_) => return Err(WebhookPostError::Validation),
+    };
     client
         .post(url)
         .body(body)

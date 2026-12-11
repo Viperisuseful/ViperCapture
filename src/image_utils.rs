@@ -30,6 +30,10 @@ pub fn image_dimensions(bytes: &[u8]) -> RenderResult<(u32, u32)> {
     Ok(image.dimensions())
 }
 
+/// Resize fitting within the requested dimensions, never upscaling past the
+/// source — the same contract Pillow's `thumbnail()` gives the Python engine.
+/// Capping at the source size is also the memory-safety boundary: a hostile
+/// `width`/`height` pair can never allocate more than the capture itself.
 pub fn resize_image(image: &DynamicImage, width: Option<u32>, height: Option<u32>) -> DynamicImage {
     if width.is_none() && height.is_none() {
         return image.clone();
@@ -51,6 +55,8 @@ pub fn resize_image(image: &DynamicImage, width: Option<u32>, height: Option<u32
         }
         _ => unreachable!(),
     };
+    let target_width = target_width.min(source_width);
+    let target_height = target_height.min(source_height);
     if target_width == source_width && target_height == source_height {
         image.clone()
     } else {
@@ -165,6 +171,15 @@ pub fn process_image(
             false,
         )
     })?;
+    if let (Some(w), Some(h)) = (width, height) {
+        enforce_pixels(w, h, max_pixels)?;
+    } else {
+        enforce_pixels(
+            width.unwrap_or(decoded.width()).min(decoded.width()),
+            height.unwrap_or(decoded.height()).min(decoded.height()),
+            max_pixels,
+        )?;
+    }
     let resized = resize_image(&decoded, width, height);
     enforce_pixels(resized.width(), resized.height(), max_pixels)?;
     let encoded = encode_image(&resized, format, quality, optimize_for_speed)?;
@@ -184,6 +199,7 @@ pub fn generate_thumbnail(
     format: OutputFormat,
     quality: Option<u32>,
     max_output_bytes: usize,
+    max_pixels: u64,
 ) -> RenderResult<EncodedImage> {
     let decoded = image::load_from_memory(bytes).map_err(|_| {
         RenderError::new(
@@ -193,7 +209,11 @@ pub fn generate_thumbnail(
             false,
         )
     })?;
+    if let (Some(w), Some(h)) = (options.width, options.height) {
+        enforce_pixels(w, h, max_pixels)?;
+    }
     let resized = resize_image(&decoded, options.width, options.height);
+    enforce_pixels(resized.width(), resized.height(), max_pixels)?;
     let encoded = encode_image(&resized, format, quality, false)?;
     enforce_bytes(encoded.len(), max_output_bytes)?;
     Ok(EncodedImage {

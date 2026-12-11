@@ -11,6 +11,7 @@ pub mod error;
 pub mod image_utils;
 pub mod js_metadata;
 pub mod js_shadow;
+pub mod net_policy;
 pub mod render_cache;
 pub mod s3;
 pub mod schedules;

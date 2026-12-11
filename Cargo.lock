@@ -8984,6 +8984,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "fnmatch-regex",
+ "futures",
  "hex",
  "hmac",
  "html2md",

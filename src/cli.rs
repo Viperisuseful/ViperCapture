@@ -365,7 +365,7 @@ pub fn build_capture_payload(args: &CaptureArgs) -> CliResult<Value> {
         payload.insert("lazy_load".into(), json!(lazy));
     }
     if let Some(profile) = &args.capture_profile {
-        payload.insert("capture_profile".into(), json!(profile));
+        payload.insert("profile".into(), json!(profile));
     }
     if let Some(cache_key) = &args.cache_key {
         payload.insert("cache_key".into(), json!(cache_key));
@@ -560,7 +560,7 @@ pub fn build_capture_payload(args: &CaptureArgs) -> CliResult<Value> {
         image.insert("quality".into(), json!(quality));
     }
     if let Some(width) = args.image_width {
-        image.insert("max_width".into(), json!(width));
+        image.insert("width".into(), json!(width));
     }
     if args.transparent == Some(true) {
         image.insert("transparent_background".into(), json!(true));
@@ -581,10 +581,10 @@ pub fn build_capture_payload(args: &CaptureArgs) -> CliResult<Value> {
     if !args.js.is_empty() || !args.click.is_empty() {
         let mut actions = Vec::new();
         for selector in &args.click {
-            actions.push(json!({"kind": "click", "selector": selector}));
+            actions.push(json!({"type": "click", "selector": selector}));
         }
         for script in &args.js {
-            actions.push(json!({"kind": "js", "value": script}));
+            actions.push(json!({"type": "javascript", "value": script}));
         }
         payload.insert("actions".into(), json!(actions));
     }
@@ -842,8 +842,24 @@ pub async fn cmd_jobs(server: &str, key: Option<&str>, command: &JobsCommand) ->
                 if !follow {
                     break;
                 }
+                let entry_count = value
+                    .get("logs")
+                    .and_then(Value::as_array)
+                    .map(|v| v.len())
+                    .unwrap_or(0);
                 if let Some(next) = value.get("next_after").and_then(Value::as_u64) {
                     cursor = Some(next);
+                }
+                let terminal = matches!(
+                    value.get("status").and_then(Value::as_str),
+                    Some("succeeded") | Some("failed") | Some("expired") | Some("cancelled")
+                );
+                let webhook_pending = value
+                    .get("webhook_pending")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if terminal && !webhook_pending && entry_count == 0 {
+                    break;
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }

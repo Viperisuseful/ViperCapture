@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 const VPX_QUALITY: &[&str] = &["-deadline", "realtime", "-cpu-used", "4", "-crf", "12"];
 const H264_QUALITY: &[&str] = &["-preset", "fast"];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum VideoFormat {
     Webm,
     Mp4,
@@ -194,6 +194,24 @@ fn ffmpeg_has_encoder(ffmpeg: &Path, name: &str) -> bool {
 }
 
 fn probe_hardware_encoder(ffmpeg: &Path, format: VideoFormat) -> Option<HardwareEncoder> {
+    // The probe encodes a test frame per candidate encoder — far too
+    // expensive to repeat on every render, and the answer cannot change
+    // while the process lives.
+    static CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<String, Option<HardwareEncoder>>>> =
+        OnceLock::new();
+    let cache_key = format!("{}:{format:?}", ffmpeg.display());
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Some(found) = cache.lock().ok().and_then(|c| c.get(&cache_key).cloned()) {
+        return found;
+    }
+    let probed = probe_hardware_encoder_uncached(ffmpeg, format);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(cache_key, probed.clone());
+    }
+    probed
+}
+
+fn probe_hardware_encoder_uncached(ffmpeg: &Path, format: VideoFormat) -> Option<HardwareEncoder> {
     for encoder in hardware_encoders(format) {
         if !ffmpeg_has_encoder(ffmpeg, encoder.name) {
             continue;
@@ -224,24 +242,31 @@ fn probe_hardware_encoder(ffmpeg: &Path, format: VideoFormat) -> Option<Hardware
     None
 }
 
+/// Run ffmpeg to completion with a hard timeout. `kill_on_drop` matters here:
+/// the synchronous version used to abandon the blocking task on timeout,
+/// leaving the encoder running — and racing the fallback encode, which writes
+/// the same output file.
 async fn run_process(args: &[String], timeout_secs: u64) -> (i32, Vec<u8>) {
     if args.is_empty() {
         return (-1, Vec::new());
     }
-    let args = args.to_vec();
+    let child = tokio::process::Command::new(&args[0])
+        .args(&args[1..])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+    let child = match child {
+        Ok(child) => child,
+        Err(_) => return (-1, Vec::new()),
+    };
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(timeout_secs),
-        tokio::task::spawn_blocking(move || {
-            std::process::Command::new(&args[0])
-                .args(&args[1..])
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .output()
-        }),
+        child.wait_with_output(),
     )
     .await;
     match result {
-        Ok(Ok(Ok(output))) => (output.status.code().unwrap_or(-1), output.stderr),
+        Ok(Ok(output)) => (output.status.code().unwrap_or(-1), output.stderr),
         _ => (-1, Vec::new()),
     }
 }

@@ -739,12 +739,34 @@ impl RenderRequest {
                 return err("MHTML side output requires the Chromium engine");
             }
         }
+        for (label, value) in [("width", self.image.width), ("height", self.image.height)] {
+            if let Some(v) = value {
+                if !(1..=65_535).contains(&v) {
+                    return err(format!("image {label} is outside its accepted range"));
+                }
+            }
+        }
+        if let Some(q) = self.image.quality {
+            if !(1..=100).contains(&q) {
+                return err("quality is outside its accepted range");
+            }
+        }
         if let Some(thumbs) = &self.image.thumbnails {
             if thumbs.is_empty() || thumbs.len() > MAX_THUMBNAILS {
                 return err("thumbnails may contain at most 5 entries");
             }
             if has_duplicates(thumbs.iter().map(|v| v.name.as_str())) {
                 return err("thumbnail names must be unique");
+            }
+            for thumb in thumbs {
+                if thumb.width.is_none() && thumb.height.is_none() {
+                    return err("thumbnail width or height is required");
+                }
+                for value in [thumb.width, thumb.height].into_iter().flatten() {
+                    if !(10..=2_000).contains(&value) {
+                        return err("thumbnail dimensions are outside their accepted range");
+                    }
+                }
             }
         }
         if has_bundle {

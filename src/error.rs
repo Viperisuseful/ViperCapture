@@ -41,7 +41,16 @@ impl RenderError {
         Self::new("invalid_request", message, 422, false)
     }
     pub fn internal(message: impl Into<String>) -> Self {
-        Self::new("render_failed", message, 500, true)
+        // Raw SQLite and I/O error strings are operator detail, not client
+        // detail: Python logged the exception and answered with the generic
+        // internal_error document. The message is kept server-side only.
+        tracing::error!("internal error: {}", message.into());
+        Self::new(
+            "internal_error",
+            "The render could not be completed.",
+            500,
+            true,
+        )
     }
 }
 

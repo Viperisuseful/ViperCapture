@@ -218,30 +218,31 @@ pub async fn handle_challenge(
         let timeout = std::time::Duration::from_millis(request.captcha.timeout_ms as u64);
         let payload = serde_json::to_vec(&challenge).unwrap_or_default();
         let command = command.to_string();
-        let outcome = tokio::time::timeout(
-            timeout,
-            tokio::task::spawn_blocking(move || {
-                let mut parts = command.split_whitespace();
-                let program = parts.next().unwrap_or("");
-                let mut child = match std::process::Command::new(program)
-                    .args(parts)
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                {
-                    Ok(child) => child,
-                    Err(_) => return Some(false),
-                };
-                if let Some(mut stdin) = child.stdin.take() {
-                    use std::io::Write;
-                    let _ = stdin.write_all(&payload);
-                }
-                child.wait().map(|status| status.success()).ok()
-            }),
-        )
+        let outcome = tokio::time::timeout(timeout, async move {
+            let mut parts = command.split_whitespace();
+            let program = parts.next().unwrap_or("");
+            // kill_on_drop: when the timeout fires this future is dropped and
+            // the handler process is killed instead of outliving the render.
+            let mut child = match tokio::process::Command::new(program)
+                .args(parts)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(_) => return Some(false),
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                use tokio::io::AsyncWriteExt;
+                let _ = stdin.write_all(&payload).await;
+                drop(stdin);
+            }
+            child.wait().await.map(|status| status.success()).ok()
+        })
         .await;
-        let cleared = matches!(outcome, Ok(Ok(Some(true))));
+        let cleared = matches!(outcome, Ok(Some(true)));
         if outcome.is_err() {
             return Err(RenderError::new(
                 "captcha_handler_timeout",

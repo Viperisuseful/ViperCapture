@@ -248,6 +248,40 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(sha2::Sha256::digest(bytes))
 }
 
+/// Closes the browser context when the render future is dropped for any
+/// reason — early error returns, deadline expiry, or the caller going away.
+/// playwright-rs contexts have no `Drop` of their own and browsers are shared
+/// and long-lived, so an unclosed context leaks a renderer process for the
+/// life of the browser.
+struct ContextGuard {
+    context: Option<BrowserContext>,
+}
+
+impl ContextGuard {
+    fn new(context: &BrowserContext) -> Self {
+        Self {
+            context: Some(context.clone()),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.context = None;
+    }
+}
+
+impl Drop for ContextGuard {
+    fn drop(&mut self) {
+        if let Some(context) = self.context.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(5), context.close()).await;
+                });
+            }
+        }
+    }
+}
+
 fn route_matches(url: &str, pattern: &str) -> bool {
     glob_to_regex(pattern)
         .map(|re| re.is_match(url))
@@ -491,11 +525,29 @@ fn ensure_dimensions(
     scale: f64,
     limits: &RenderLimits,
 ) -> RenderResult<()> {
-    let pixels = (width * scale).ceil() as u64 * (height * scale).ceil() as u64;
+    let output_width = (width * scale).ceil() as u64;
+    let output_height = (height * scale).ceil() as u64;
+    let mut requested = [output_width, output_height];
+    requested.sort_unstable();
+    let mut allowed = [
+        limits.max_viewport_width as u64,
+        limits.max_viewport_height as u64,
+    ];
+    allowed.sort_unstable();
+    if requested[0] > allowed[0] || requested[1] > allowed[1] {
+        return Err(RenderError::new(
+            "output_dimensions_exceeded",
+            "The requested output dimensions exceed the account limit.",
+            413,
+            false,
+        )
+        .details(json!({"max_width":limits.max_viewport_width,"max_height":limits.max_viewport_height})));
+    }
+    let pixels = output_width * output_height;
     if pixels > limits.max_pixels {
         return Err(RenderError::new(
-            "output_too_large",
-            "The requested capture exceeds the pixel output limit.",
+            "pixel_limit_exceeded",
+            "The requested output exceeds the pixel limit.",
             413,
             false,
         )
@@ -1221,7 +1273,12 @@ impl RenderEngine {
                     let format = request.output;
                     let quality = request.image.quality;
                     let max = limits.output_bytes;
-                    move || image_utils::generate_thumbnail(&body, &thumb, format, quality, max)
+                    let max_pixels = limits.max_pixels;
+                    move || {
+                        image_utils::generate_thumbnail(
+                            &body, &thumb, format, quality, max, max_pixels,
+                        )
+                    }
                 })
                 .await
                 .map_err(|e| RenderError::internal(e.to_string()))??;
@@ -1386,10 +1443,6 @@ impl RenderEngine {
         if let Some(state) = profile_state {
             builder = builder.storage_state(state.clone());
         }
-        let headers = header_map(&request.headers);
-        if !headers.is_empty() {
-            builder = builder.extra_http_headers(headers);
-        }
         let _ = desc_dsf;
         Ok(builder.build())
     }
@@ -1437,6 +1490,45 @@ impl RenderEngine {
         limits: &RenderLimits,
         profile_state: Option<&StorageState>,
     ) -> RenderResult<(RenderArtifact, Option<StorageState>)> {
+        let public_urls = crate::net_policy::shared_validator();
+        let target_url = request
+            .url
+            .clone()
+            .or_else(|| request.base_url.clone())
+            .unwrap_or_else(|| "about:blank".to_string());
+        if self.options.hosted
+            && target_url != "about:blank"
+            && !public_urls.is_public(&target_url).await
+        {
+            return Err(RenderError::new(
+                "target_not_public",
+                "Private or non-public target URLs are blocked.",
+                400,
+                false,
+            ));
+        }
+        ensure_dimensions(
+            request.viewport.width as f64,
+            request.viewport.height as f64,
+            request.viewport.device_scale_factor,
+            limits,
+        )?;
+        if request.wait_for.timeout_ms > limits.wait_timeout_ms {
+            return Err(RenderError::new(
+                "wait_limit_exceeded",
+                "The wait timeout exceeds the plan limit.",
+                413,
+                false,
+            ));
+        }
+        if request.wait_for.delay_ms > limits.delay_ms {
+            return Err(RenderError::new(
+                "delay_limit_exceeded",
+                "The wait delay exceeds the plan limit.",
+                413,
+                false,
+            ));
+        }
         let video_temp = if matches!(
             request.output,
             OutputFormat::Webm | OutputFormat::Mp4 | OutputFormat::Gif
@@ -1468,6 +1560,7 @@ impl RenderEngine {
             .new_context_with_options(context_options)
             .await
             .map_err(map_pw)?;
+        let mut context_guard = ContextGuard::new(&context);
         let tracing = if request.diagnostics.bundle && request.diagnostics.include_trace {
             let tracing = context.tracing().await.ok();
             if let Some(tracing) = &tracing {
@@ -1532,7 +1625,10 @@ impl RenderEngine {
             context.add_cookies(&cookies).await.map_err(map_pw)?;
         }
         let blocked_subresources = Arc::new(AtomicUsize::new(0));
-        let routing_needed = !request.headers.is_empty()
+        let blocked_private = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (hosted_inflight_tx, hosted_inflight_rx) = tokio::sync::watch::channel(0usize);
+        let routing_needed = self.options.hosted
+            || !request.headers.is_empty()
             || !request.network.block_url_patterns.is_empty()
             || !request.network.block_resource_types.is_empty()
             || request.cleanup.block_ads
@@ -1548,12 +1644,23 @@ impl RenderEngine {
                 .collect();
             let cleanup = request.cleanup.clone();
             let counter = blocked_subresources.clone();
+            let hosted = self.options.hosted;
+            let validator = public_urls.clone();
+            let private_flag = blocked_private.clone();
+            let inflight = hosted_inflight_tx.clone();
+            let target = target_url.clone();
+            let custom: Vec<(String, String)> = header_map(&request.headers).into_iter().collect();
             context
                 .route("**/*", move |route| {
                     let patterns = patterns.clone();
                     let resource_types = resource_types.clone();
                     let cleanup = cleanup.clone();
                     let counter = counter.clone();
+                    let validator = validator.clone();
+                    let private_flag = private_flag.clone();
+                    let inflight = inflight.clone();
+                    let target = target.clone();
+                    let custom = custom.clone();
                     async move {
                         let req = route.request();
                         let url = req.url();
@@ -1563,6 +1670,17 @@ impl RenderEngine {
                         {
                             route.continue_(None).await?;
                             return Ok(());
+                        }
+                        if hosted {
+                            inflight.send_modify(|n| *n += 1);
+                            let public = validator.is_public(&url).await;
+                            inflight.send_modify(|n| *n -= 1);
+                            if !public {
+                                counter.fetch_add(1, Ordering::SeqCst);
+                                private_flag.store(true, Ordering::SeqCst);
+                                route.abort(Some("blockedbyclient")).await?;
+                                return Ok(());
+                            }
                         }
                         let main_document = req.resource_type() == "document"
                             && req.is_navigation_request()
@@ -1585,7 +1703,93 @@ impl RenderEngine {
                             route.abort(Some("blockedbyclient")).await?;
                             return Ok(());
                         }
-                        route.continue_(None).await
+                        if custom.is_empty() {
+                            route.continue_(None).await
+                        } else {
+                            let browser_headers: Vec<(String, String)> =
+                                req.headers().into_iter().collect();
+                            let merged = crate::net_policy::routed_headers(
+                                &url,
+                                &target,
+                                &browser_headers,
+                                &custom,
+                            );
+                            let overrides = playwright_rs::protocol::ContinueOptions::builder()
+                                .headers(merged.into_iter().collect())
+                                .build();
+                            route.continue_(Some(overrides)).await
+                        }
+                    }
+                })
+                .await
+                .map_err(map_pw)?;
+        }
+        // Hosted mode closes every WebSocket: unlike routed requests their
+        // frames cannot be inspected, so even a public socket is cut, matching
+        // the Python network policy. Outside hosted mode sockets are closed
+        // only when the websocket resource type or a URL pattern says so.
+        let block_websocket_type = request
+            .network
+            .block_resource_types
+            .iter()
+            .any(|v| v.as_str() == "websocket");
+        if self.options.hosted
+            || block_websocket_type
+            || !request.network.block_url_patterns.is_empty()
+            || request.cleanup.block_ads
+            || request.cleanup.block_trackers
+            || request.cleanup.block_chats
+        {
+            let hosted = self.options.hosted;
+            let validator = public_urls.clone();
+            let private_flag = blocked_private.clone();
+            let inflight = hosted_inflight_tx.clone();
+            let counter = blocked_subresources.clone();
+            let patterns = request.network.block_url_patterns.clone();
+            let cleanup = request.cleanup.clone();
+            context
+                .route_web_socket("**", move |socket| {
+                    let validator = validator.clone();
+                    let private_flag = private_flag.clone();
+                    let inflight = inflight.clone();
+                    let counter = counter.clone();
+                    let patterns = patterns.clone();
+                    let cleanup = cleanup.clone();
+                    async move {
+                        if hosted {
+                            inflight.send_modify(|n| *n += 1);
+                            let public = validator.is_public(socket.url()).await;
+                            inflight.send_modify(|n| *n -= 1);
+                            if !public {
+                                counter.fetch_add(1, Ordering::SeqCst);
+                                private_flag.store(true, Ordering::SeqCst);
+                                socket
+                                    .close(Some(
+                                        playwright_rs::protocol::WebSocketRouteCloseOptions::default()
+                                            .code(1008)
+                                            .reason("Blocked by render network policy"),
+                                    ))
+                                    .await?;
+                                return Ok(());
+                            }
+                        }
+                        let blocked = hosted
+                            || block_websocket_type
+                            || patterns.iter().any(|pattern| route_matches(&socket.url(), pattern))
+                            || cleanup_category(&socket.url(), &cleanup).is_some();
+                        if blocked {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            socket
+                                .close(Some(
+                                    playwright_rs::protocol::WebSocketRouteCloseOptions::default()
+                                        .code(1008)
+                                        .reason("Blocked by render network policy"),
+                                ))
+                                .await?;
+                        } else {
+                            socket.connect_to_server().await?;
+                        }
+                        Ok(())
                     }
                 })
                 .await
@@ -1711,6 +1915,26 @@ impl RenderEngine {
         if let Some(response) = navigation {
             navigation_status = Some(response.status());
         }
+        if self.options.hosted {
+            let mut rx = hosted_inflight_rx.clone();
+            let _ = rx.wait_for(|n| *n == 0).await;
+            if blocked_private.load(Ordering::SeqCst) {
+                return Err(RenderError::new(
+                    "subresource_not_public",
+                    "The page attempted to load a private or non-public subresource.",
+                    400,
+                    false,
+                ));
+            }
+            if request.url.is_some() && !public_urls.is_public(&page.url()).await {
+                return Err(RenderError::new(
+                    "redirect_not_public",
+                    "The target redirected to a private or non-public URL.",
+                    400,
+                    false,
+                ));
+            }
+        }
         if navigation_status.is_some_and(|status| request.fail_on_status.contains(&(status as u32)))
         {
             let status = navigation_status.expect("checked");
@@ -1744,10 +1968,35 @@ impl RenderEngine {
             })?;
         }
         self.wait(&page, &request, limits).await?;
+        if self.options.hosted {
+            let mut rx = hosted_inflight_rx.clone();
+            let _ = rx.wait_for(|n| *n == 0).await;
+            if blocked_private.load(Ordering::SeqCst) {
+                return Err(RenderError::new(
+                "subresource_not_public",
+                "The page attempted to load a private or non-public subresource.",
+                400,
+                false,
+                ));
+            }
+        }
         if let Some(script) = visual_cleanup_script(&request.cleanup) {
             page.evaluate_expression(&script).await.map_err(map_pw)?;
         }
         self.run_actions(&page, &request, limits).await?;
+        if self.options.hosted {
+            let mut rx = hosted_inflight_rx.clone();
+            let _ = rx.wait_for(|n| *n == 0).await;
+            if blocked_private.load(Ordering::SeqCst) {
+                return Err(RenderError::new(
+                "subresource_not_public",
+                "The page attempted to load a private or non-public subresource.",
+                400,
+                false,
+                ));
+            }
+        }
+
         if let Some(script) = visual_cleanup_script(&request.cleanup) {
             page.evaluate_expression(&script).await.map_err(map_pw)?;
         }
@@ -1758,6 +2007,18 @@ impl RenderEngine {
             self.options.captcha_handler_command.as_deref(),
         )
         .await?;
+        if self.options.hosted {
+            let mut rx = hosted_inflight_rx.clone();
+            let _ = rx.wait_for(|n| *n == 0).await;
+            if blocked_private.load(Ordering::SeqCst) {
+                return Err(RenderError::new(
+                "subresource_not_public",
+                "The page attempted to load a private or non-public subresource.",
+                400,
+                false,
+                ));
+            }
+        }
         let uses_cdp_capture = request.engine == BrowserEngine::Chromium
             && matches!(
                 request.output,
@@ -1924,7 +2185,8 @@ impl RenderEngine {
         } else {
             None
         };
-        context.close().await.ok();
+        let _ = tokio::time::timeout(Duration::from_secs(5), context.close()).await;
+        context_guard.disarm();
         Ok((artifact, saved_state))
     }
 
@@ -2231,9 +2493,36 @@ impl RenderEngine {
         let image = if request.slices.is_some() {
             Vec::new()
         } else if let Some(session) = cdp_session {
-            let clip = explicit_clip.map(|c| json!({"x":c.x,"y":c.y,"width":c.width,"height":c.height,"scale":request.viewport.device_scale_factor})).or_else(|| {
-                if request.full_page { Some(json!({"x":0.0,"y":0.0,"width":width,"height":height,"scale":request.viewport.device_scale_factor})) } else { None }
-            });
+            // CDP clips are document-relative while Playwright bounding boxes
+            // are viewport-relative, so the scroll offset has to be measured
+            // and added back. Python applies the same correction; without it
+            // any capture after a scroll action shoots the wrong region.
+            let mut scroll_x = 0.0;
+            let mut scroll_y = 0.0;
+            if !request.full_page && request.clip.is_none() {
+                if let Ok(value) = page
+                    .evaluate::<(), Value>(
+                        "() => ({x: window.scrollX, y: window.scrollY})",
+                        None,
+                    )
+                    .await
+                {
+                    scroll_x = value.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+                    scroll_y = value.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+                }
+            }
+            let (clip_x, clip_y) = if let Some(clip) = &request.clip {
+                (clip.x, clip.y)
+            } else if request.full_page {
+                (0.0, 0.0)
+            } else if let Some(explicit) = explicit_clip {
+                (explicit.x + scroll_x, explicit.y + scroll_y)
+            } else {
+                (scroll_x, scroll_y)
+            };
+            let clip = Some(
+                json!({"x":clip_x,"y":clip_y,"width":width,"height":height,"scale":request.viewport.device_scale_factor}),
+            );
             capture_cdp_image(
                 session,
                 screenshot_output,
@@ -2241,7 +2530,7 @@ impl RenderEngine {
                 request.image.quality,
                 request.image.transparent_background,
                 request.image.optimize_for_speed,
-                !request.full_page,
+                true,
             )
             .await?
         } else {
@@ -2405,11 +2694,11 @@ impl RenderEngine {
     ) -> RenderResult<RenderArtifact> {
         use crate::video as video_pipeline;
         let options = request.video.clone().unwrap_or_default();
-        let video_dir =
-            std::env::temp_dir().join(format!("vipercapture-video-{}", uuid::Uuid::new_v4()));
-        tokio::fs::create_dir_all(&video_dir).await.map_err(|e| {
-            RenderError::internal(format!("video workspace could not be created: {e}"))
-        })?;
+        // RAII workspace: every error return and a dropped render future
+        // reclaims the frames, where the manual cleanup used to leak them.
+        let video_workspace =
+            tempfile::tempdir().map_err(|e| RenderError::internal(e.to_string()))?;
+        let video_dir = video_workspace.path().to_path_buf();
         let format = match request.output {
             OutputFormat::Webm => video_pipeline::VideoFormat::Webm,
             OutputFormat::Mp4 => video_pipeline::VideoFormat::Mp4,
@@ -2521,8 +2810,7 @@ impl RenderEngine {
             .map(|m| m.len())
             .unwrap_or(0);
         if size == 0 {
-            let _ = tokio::fs::remove_dir_all(&video_dir).await;
-            return Err(RenderError::new(
+                return Err(RenderError::new(
                 "empty_output",
                 "The renderer produced an empty video.",
                 502,
@@ -2530,8 +2818,7 @@ impl RenderEngine {
             ));
         }
         if size as usize > limits.output_bytes {
-            let _ = tokio::fs::remove_dir_all(&video_dir).await;
-            return Err(RenderError::new(
+                return Err(RenderError::new(
                 "output_too_large",
                 "The rendered video exceeds the output limit.",
                 413,
@@ -2541,7 +2828,6 @@ impl RenderEngine {
         let body = tokio::fs::read(&final_path)
             .await
             .map_err(|e| RenderError::internal(e.to_string()))?;
-        let _ = tokio::fs::remove_dir_all(&video_dir).await;
         Ok(RenderArtifact::new(body, image_utils::content_type(request.output), format!("vipercapture.{}", extension(request.output))).with_metadata(json!({
             "width":request.viewport.width,"height":request.viewport.height,"duration_ms":actual_duration_ms,
             "navigation_status":navigation_status,"final_url":final_url,"blocked_subresources":blocked_subresources,"output_count":1
@@ -2644,17 +2930,24 @@ async fn capture_cdp_image(
 /// Query the browser's real user agent once per process and strip the
 /// HeadlessChrome marker, mirroring the Python stealth behaviour.
 async fn introspect_browser_user_agent(browser: &Browser) -> Option<String> {
-    static UA: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::const_new();
-    UA.get_or_init(|| async {
-        let page = browser.new_page().await.ok()?;
-        let value: Value = page
-            .evaluate::<(), Value>("() => navigator.userAgent", None)
-            .await
-            .ok()?;
-        page.close().await.ok();
-        let raw = value.as_str()?.to_string();
-        Some(raw.replace("HeadlessChrome/", "Chrome/"))
+    // Only a successful introspection is cached; a browser that failed to
+    // answer once must not suppress the stealth user agent for the life of
+    // the process.
+    static UA: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    UA.get_or_try_init(|| async {
+        let introspect = async {
+            let page = browser.new_page().await.ok()?;
+            let value: Value = page
+                .evaluate::<(), Value>("() => navigator.userAgent", None)
+                .await
+                .ok()?;
+            page.close().await.ok();
+            let raw = value.as_str()?.to_string();
+            Some(raw.replace("HeadlessChrome/", "Chrome/"))
+        };
+        introspect.await.ok_or(())
     })
     .await
-    .clone()
+    .ok()
+    .cloned()
 }

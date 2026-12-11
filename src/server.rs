@@ -574,6 +574,65 @@ async fn http_metrics_middleware(
     response
 }
 
+/// Security headers and framework-error reshaping. Python sets `nosniff`
+/// and `frame-ancestors` on every response, and plain framework rejections —
+/// unknown routes, wrong methods, over-limit bodies — go out in the same
+/// error document shape as application errors rather than as empty or
+/// plain-text framework pages.
+async fn security_headers_middleware(
+    request: AxumRequest<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let request_id = request
+        .extensions()
+        .get::<RequestId>()
+        .map(|v| v.0.clone())
+        .unwrap_or_else(|| "req_invalid".into());
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers
+        .entry(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(HeaderValue::from_static("nosniff"));
+    headers
+        .entry(axum::http::header::CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static("frame-ancestors 'none'"));
+    let status = response.status();
+    let is_json = response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json"));
+    if matches!(status.as_u16(), 405 | 413) && !is_json {
+        let (code, message) = if status.as_u16() == 405 {
+            ("method_not_allowed", "The request method is not allowed.")
+        } else {
+            ("limit_exceeded", "The request exceeds an allowed limit.")
+        };
+        return crate::error::response_with_request_id(
+            &RenderError::new(code, message, status.as_u16(), status.as_u16() == 413),
+            &request_id,
+        );
+    }
+    response
+}
+
+async fn not_found_fallback(request: AxumRequest<axum::body::Body>) -> Response {
+    let request_id = request
+        .extensions()
+        .get::<RequestId>()
+        .map(|v| v.0.clone())
+        .unwrap_or_else(|| "req_invalid".into());
+    error_response(
+        RenderError::new(
+            "not_found",
+            "The requested resource was not found.",
+            404,
+            false,
+        ),
+        &request_id,
+    )
+}
+
 async fn request_id_middleware(mut request: AxumRequest<axum::body::Body>, next: Next) -> Response {
     let supplied = request
         .headers()
@@ -608,6 +667,36 @@ async fn request_id_middleware(mut request: AxumRequest<axum::body::Body>, next:
         response.headers_mut().insert("x-request-id", value);
     }
     response
+}
+
+/// Releases a project's concurrency lease when the middleware future is
+/// dropped — hyper drops in-flight response futures when the client
+/// disconnects, and without this the lease would linger until its expiry
+/// and eventually lock the project out after enough aborted renders.
+struct LeaseReleaseGuard {
+    control: std::sync::Arc<crate::control_plane::ControlPlane>,
+    project: Option<String>,
+}
+
+impl LeaseReleaseGuard {
+    async fn release_now(mut self) {
+        if let Some(project) = self.project.take() {
+            self.control.release(&project).await;
+        }
+    }
+}
+
+impl Drop for LeaseReleaseGuard {
+    fn drop(&mut self) {
+        if let Some(project) = self.project.take() {
+            let control = self.control.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    control.release(&project).await;
+                });
+            }
+        }
+    }
 }
 
 async fn auth_middleware(
@@ -762,11 +851,13 @@ async fn auth_middleware(
             acquired_project = Some(identity.project_id.clone());
         }
     }
+    let lease_guard = acquired_project.as_ref().map(|project| LeaseReleaseGuard {
+        control: control.as_ref().unwrap().clone(),
+        project: Some(project.clone()),
+    });
     request.extensions_mut().insert(auth);
     if state.config.process_role == "worker" && protected_api && !path.starts_with("/v1/admin/") {
-        if let Some(project) = acquired_project.as_deref() {
-            control.as_ref().unwrap().release(project).await;
-        }
+        // The lease guard releases the project lease when it drops.
         let request_id = request
             .extensions()
             .get::<RequestId>()
@@ -783,8 +874,8 @@ async fn auth_middleware(
         );
     }
     let response = next.run(request).await;
-    if let Some(project) = acquired_project.as_deref() {
-        control.as_ref().unwrap().release(project).await;
+    if let Some(guard) = lease_guard {
+        guard.release_now().await;
     }
     response
 }
@@ -827,16 +918,22 @@ async fn index() -> Response {
 }
 
 fn mp4_available() -> bool {
-    // Match the Python service conservatively: ffmpeg is considered usable when
-    // it is executable and reports libx264. The full encoder probe is still used
-    // before video encoding in the render path.
-    let executable = std::env::var("VIPERCAPTURE_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
-    let output = std::process::Command::new(&executable)
-        .arg("-hide_banner")
-        .arg("-encoders")
-        .output();
-    output.ok().is_some_and(|o| {
-        o.status.success() && String::from_utf8_lossy(&o.stdout).contains("libx264")
+    // Cached process-wide: the answer cannot change at runtime, and probing
+    // per request spawned an ffmpeg process on every unauthenticated
+    // /app-config call.
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        // Match the Python service conservatively: ffmpeg is considered usable when
+        // it is executable and reports libx264. The full encoder probe is still used
+        // before video encoding in the render path.
+        let executable = std::env::var("VIPERCAPTURE_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
+        let output = std::process::Command::new(&executable)
+            .arg("-hide_banner")
+            .arg("-encoders")
+            .output();
+        output.ok().is_some_and(|o| {
+            o.status.success() && String::from_utf8_lossy(&o.stdout).contains("libx264")
+        })
     })
 }
 
@@ -1258,7 +1355,11 @@ async fn render_job_payload_inner(
     job: JobRecord,
 ) -> Result<(crate::engine::RenderArtifact, u64), RenderError> {
     if payload.cache {
-        if let Some(cached) = state.render_cache.get(&payload, None).await {
+        if let Some(cached) = state
+            .render_cache
+            .get(&payload, project_id_from_job_request(&job.request_id))
+            .await
+        {
             if let Some(service) = state.jobs.read().await.clone() {
                 service
                     .record_log(
@@ -1334,36 +1435,6 @@ async fn render_job_payload_inner(
     }
 }
 
-fn is_public_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v) => {
-            let o = v.octets();
-            !(o[0] == 0
-                || o[0] == 10
-                || o[0] == 127
-                || (o[0] == 169 && o[1] == 254)
-                || (o[0] == 172 && (16..=31).contains(&o[1]))
-                || (o[0] == 192 && o[1] == 168)
-                || o[0] >= 224
-                || (o[0] == 100 && (64..=127).contains(&o[1]))
-                || (o[0] == 192 && o[1] == 0)
-                || (o[0] == 192 && o[1] == 0 && o[2] == 2)
-                || (o[0] == 198 && (18..=19).contains(&o[1]))
-                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
-                || (o[0] == 203 && o[1] == 0 && o[2] == 113))
-        }
-        std::net::IpAddr::V6(v) => {
-            let s = v.segments();
-            !(v.is_unspecified()
-                || v.is_loopback()
-                || v.is_multicast()
-                || (s[0] & 0xff00) == 0xfe00
-                || (s[0] & 0xffc0) == 0xfe80
-                || s[0] == 0x2001 && s[1] == 0x0db8)
-        }
-    }
-}
-
 async fn validate_webhook_target(config: &ServerConfig, url: &url::Url) -> RenderResult<()> {
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return Err(RenderError::new(
@@ -1381,7 +1452,11 @@ async fn validate_webhook_target(config: &ServerConfig, url: &url::Url) -> Rende
             false,
         ));
     }
-    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    let host_raw = url.host_str().unwrap_or_default();
+    let host = host_raw
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host_raw);
     let port = url
         .port_or_known_default()
         .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
@@ -1407,7 +1482,7 @@ async fn validate_webhook_target(config: &ServerConfig, url: &url::Url) -> Rende
         )
     })?;
     let ips: Vec<std::net::IpAddr> = addresses.map(|addr| addr.ip()).collect();
-    if ips.is_empty() || (!config.allow_private_webhooks && !ips.iter().all(|ip| is_public_ip(*ip)))
+    if ips.is_empty() || (!config.allow_private_webhooks && !ips.iter().all(|ip| crate::net_policy::ip_is_public(*ip)))
     {
         return Err(RenderError::new(
             "webhook_url_not_public",
@@ -3785,6 +3860,111 @@ async fn visual_diff_endpoint(
     request_id: Extension<RequestId>,
     mut multipart: Multipart,
 ) -> Response {
+    // The upload is fully collected before the diff slot is taken — a slow
+    // client trickling its body must not hold the slot away from completed
+    // uploads waiting to compute.
+    let mut baseline: Option<Bytes> = None;
+    let mut current: Option<Bytes> = None;
+    let mut pixel_threshold = 0u8;
+    let mut max_difference_ratio = 0.0f64;
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(error) => {
+                return render_error(
+                    RenderError::new(
+                        "diff_options_invalid",
+                        format!("Multipart input is invalid: {error}"),
+                        422,
+                        false,
+                    ),
+                    &request_id,
+                );
+            }
+        };
+        let name = field.name().unwrap_or_default().to_string();
+        let bytes = match field.bytes().await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return render_error(
+                    RenderError::new(
+                        "diff_options_invalid",
+                        format!("Multipart input is invalid: {error}"),
+                        422,
+                        false,
+                    ),
+                    &request_id,
+                );
+            }
+        };
+        match name.as_str() {
+            "baseline" => baseline = Some(bytes),
+            "current" => current = Some(bytes),
+            "pixel_threshold" => {
+                let Ok(text) = std::str::from_utf8(&bytes) else {
+                        return render_error(
+                        RenderError::new(
+                            "diff_options_invalid",
+                            "pixel_threshold must be between 0 and 255",
+                            422,
+                            false,
+                        ),
+                        &request_id,
+                    );
+                };
+                let Ok(value) = text.parse::<u8>() else {
+                        return render_error(
+                        RenderError::new(
+                            "diff_options_invalid",
+                            "pixel_threshold must be between 0 and 255",
+                            422,
+                            false,
+                        ),
+                        &request_id,
+                    );
+                };
+                pixel_threshold = value;
+            }
+            "max_difference_ratio" => {
+                let Ok(text) = std::str::from_utf8(&bytes) else {
+                        return render_error(
+                        RenderError::new(
+                            "diff_options_invalid",
+                            "max_difference_ratio must be between 0 and 1",
+                            422,
+                            false,
+                        ),
+                        &request_id,
+                    );
+                };
+                let Ok(value) = text.parse::<f64>() else {
+                        return render_error(
+                        RenderError::new(
+                            "diff_options_invalid",
+                            "max_difference_ratio must be between 0 and 1",
+                            422,
+                            false,
+                        ),
+                        &request_id,
+                    );
+                };
+                max_difference_ratio = value;
+            }
+            _ => {}
+        }
+    }
+    let (Some(baseline), Some(current)) = (baseline, current) else {
+        return render_error(
+            RenderError::new(
+                "diff_options_invalid",
+                "baseline and current image files are required",
+                422,
+                false,
+            ),
+            &request_id,
+        );
+    };
     let permit = match tokio::time::timeout(
         Duration::from_secs(CAPTURE_QUEUE_TIMEOUT_SECONDS),
         state.diff_slots.clone().acquire_owned(),
@@ -3803,115 +3983,6 @@ async fn visual_diff_endpoint(
                 &request_id,
             );
         }
-    };
-    let mut baseline: Option<Bytes> = None;
-    let mut current: Option<Bytes> = None;
-    let mut pixel_threshold = 0u8;
-    let mut max_difference_ratio = 0.0f64;
-    loop {
-        let field = match multipart.next_field().await {
-            Ok(Some(field)) => field,
-            Ok(None) => break,
-            Err(error) => {
-                drop(permit);
-                return render_error(
-                    RenderError::new(
-                        "diff_options_invalid",
-                        format!("Multipart input is invalid: {error}"),
-                        422,
-                        false,
-                    ),
-                    &request_id,
-                );
-            }
-        };
-        let name = field.name().unwrap_or_default().to_string();
-        let bytes = match field.bytes().await {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                drop(permit);
-                return render_error(
-                    RenderError::new(
-                        "diff_options_invalid",
-                        format!("Multipart input is invalid: {error}"),
-                        422,
-                        false,
-                    ),
-                    &request_id,
-                );
-            }
-        };
-        match name.as_str() {
-            "baseline" => baseline = Some(bytes),
-            "current" => current = Some(bytes),
-            "pixel_threshold" => {
-                let Ok(text) = std::str::from_utf8(&bytes) else {
-                    drop(permit);
-                    return render_error(
-                        RenderError::new(
-                            "diff_options_invalid",
-                            "pixel_threshold must be between 0 and 255",
-                            422,
-                            false,
-                        ),
-                        &request_id,
-                    );
-                };
-                let Ok(value) = text.parse::<u8>() else {
-                    drop(permit);
-                    return render_error(
-                        RenderError::new(
-                            "diff_options_invalid",
-                            "pixel_threshold must be between 0 and 255",
-                            422,
-                            false,
-                        ),
-                        &request_id,
-                    );
-                };
-                pixel_threshold = value;
-            }
-            "max_difference_ratio" => {
-                let Ok(text) = std::str::from_utf8(&bytes) else {
-                    drop(permit);
-                    return render_error(
-                        RenderError::new(
-                            "diff_options_invalid",
-                            "max_difference_ratio must be between 0 and 1",
-                            422,
-                            false,
-                        ),
-                        &request_id,
-                    );
-                };
-                let Ok(value) = text.parse::<f64>() else {
-                    drop(permit);
-                    return render_error(
-                        RenderError::new(
-                            "diff_options_invalid",
-                            "max_difference_ratio must be between 0 and 1",
-                            422,
-                            false,
-                        ),
-                        &request_id,
-                    );
-                };
-                max_difference_ratio = value;
-            }
-            _ => {}
-        }
-    }
-    let (Some(baseline), Some(current)) = (baseline, current) else {
-        drop(permit);
-        return render_error(
-            RenderError::new(
-                "diff_options_invalid",
-                "baseline and current image files are required",
-                422,
-                false,
-            ),
-            &request_id,
-        );
     };
     let result = tokio::task::spawn_blocking(move || {
         crate::visual_diff::compare_images(
@@ -4177,25 +4248,7 @@ async fn compare_baseline(
         Ok(v) => v,
         Err(e) => return render_error(e, &request_id),
     };
-    let permit = match tokio::time::timeout(
-        Duration::from_secs(CAPTURE_QUEUE_TIMEOUT_SECONDS),
-        state.diff_slots.clone().acquire_owned(),
-    )
-    .await
-    {
-        Ok(Ok(permit)) => permit,
-        _ => {
-            return render_error(
-                RenderError::new(
-                    "diff_queue_busy",
-                    "The visual diff queue is busy.",
-                    503,
-                    true,
-                ),
-                &request_id,
-            );
-        }
-    };
+    // Collected before the diff slot is taken — see visual_diff_endpoint.
     let mut current: Option<Bytes> = None;
     let mut pixel_threshold = 0u8;
     let mut max_difference_ratio = 0.0f64;
@@ -4204,7 +4257,6 @@ async fn compare_baseline(
             Ok(Some(f)) => f,
             Ok(None) => break,
             Err(_) => {
-                drop(permit);
                 return render_error(
                     RenderError::new(
                         "diff_options_invalid",
@@ -4220,7 +4272,6 @@ async fn compare_baseline(
         let bytes = match field.bytes().await {
             Ok(b) => b,
             Err(_) => {
-                drop(permit);
                 return render_error(
                     RenderError::new(
                         "diff_options_invalid",
@@ -4248,7 +4299,6 @@ async fn compare_baseline(
         }
     }
     let Some(current) = current else {
-        drop(permit);
         return render_error(
             RenderError::new(
                 "diff_options_invalid",
@@ -4262,8 +4312,7 @@ async fn compare_baseline(
     let baseline = match control.get_baseline(&project_id, &name).await {
         Ok(Some(b)) => b,
         Ok(None) => {
-            drop(permit);
-            return render_error(
+                return render_error(
                 RenderError::new(
                     "baseline_not_found",
                     "The baseline was not found.",
@@ -4274,8 +4323,26 @@ async fn compare_baseline(
             );
         }
         Err(e) => {
-            drop(permit);
-            return render_error(e, &request_id);
+                return render_error(e, &request_id);
+        }
+    };
+    let permit = match tokio::time::timeout(
+        Duration::from_secs(CAPTURE_QUEUE_TIMEOUT_SECONDS),
+        state.diff_slots.clone().acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        _ => {
+            return render_error(
+                RenderError::new(
+                    "diff_queue_busy",
+                    "The visual diff queue is busy.",
+                    503,
+                    true,
+                ),
+                &request_id,
+            );
         }
     };
     let result = tokio::task::spawn_blocking(move || {
@@ -4360,14 +4427,22 @@ pub fn router(state: AppState) -> Router {
         .route("/openapi.json", get(openapi))
         .route("/app-config", get(app_config))
         .route("/v1/render", post(render_v1))
-        .route("/v1/diff", post(visual_diff_endpoint))
+        .route(
+            "/v1/diff",
+            post(visual_diff_endpoint).layer(DefaultBodyLimit::max(44 * 1024 * 1024)),
+        )
         .route("/metrics", get(metrics_endpoint))
         .route("/v1/baselines", get(list_baselines))
         .route(
             "/v1/baselines/{name}",
-            axum::routing::put(put_baseline).delete(delete_baseline),
+            axum::routing::put(put_baseline)
+                .delete(delete_baseline)
+                .layer(DefaultBodyLimit::max(23 * 1024 * 1024)),
         )
-        .route("/v1/baselines/{name}/compare", post(compare_baseline))
+        .route(
+            "/v1/baselines/{name}/compare",
+            post(compare_baseline).layer(DefaultBodyLimit::max(44 * 1024 * 1024)),
+        )
         .route("/take", get(screenshotone_compatible))
         .route(
             "/compat/urlbox/v1/render/sync",
@@ -4417,9 +4492,7 @@ pub fn router(state: AppState) -> Router {
         .route("/local/gpu-mode", post(set_local_gpu_mode))
         .route("/", get(index))
         .nest_service("/static", ServeDir::new("static"))
-        .layer(DefaultBodyLimit::max(
-            state.config.limits.output_bytes.max(16 * 1024 * 1024),
-        ))
+        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -4428,7 +4501,9 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             http_metrics_middleware,
         ))
+        .layer(middleware::from_fn(security_headers_middleware))
         .layer(middleware::from_fn(request_id_middleware))
+        .fallback(not_found_fallback)
         .with_state(state)
 }
 
@@ -4444,7 +4519,7 @@ async fn shutdown_endpoint(headers: axum::http::HeaderMap) -> axum::response::Re
         .get("x-vipercapture-shutdown-token")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if expected.is_empty() || supplied != expected {
+    if expected.is_empty() || !constant_time_eq(supplied.as_bytes(), expected.as_bytes()) {
         return (axum::http::StatusCode::NOT_FOUND, "Not found").into_response();
     }
     tokio::spawn(async {
@@ -4453,6 +4528,8 @@ async fn shutdown_endpoint(headers: axum::http::HeaderMap) -> axum::response::Re
         unsafe {
             libc::raise(libc::SIGINT);
         }
+        #[cfg(not(unix))]
+        std::process::exit(0);
     });
     Json(json!({"stopping":true,"pid":std::process::id()})).into_response()
 }
@@ -4476,12 +4553,23 @@ pub async fn serve(config: ServerConfig) -> Result<(), Box<dyn std::error::Error
         let dir = std::path::Path::new(&data_dir);
         if std::fs::create_dir_all(dir).is_ok() {
             let path = dir.join("shutdown-token");
-            if std::fs::write(&path, &token).is_ok() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-                }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&path)
+                    .and_then(|mut file| {
+                        use std::io::Write;
+                        file.write_all(token.as_bytes())
+                    });
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = std::fs::write(&path, &token);
             }
         }
     }

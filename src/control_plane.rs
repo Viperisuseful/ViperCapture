@@ -563,6 +563,15 @@ impl ControlPlane {
         }
     }
     pub async fn release_lease(&self, lease: Lease) {
+        // The in-memory list and the DB rows are two views of the same set:
+        // dropping only the DB row would leave a stale id behind for
+        // `release()` to pop, and its DELETE would then be a no-op while the
+        // real lease lingered until expiry.
+        if let Some(leases) = self.leases.lock().await.get_mut(&*lease.project_id) {
+            if let Some(pos) = leases.iter().position(|id| id == &lease.lease_id) {
+                leases.remove(pos);
+            }
+        }
         let db = self.db.lock().await;
         db.execute(
             "DELETE FROM active_leases WHERE id=?1",
@@ -802,12 +811,23 @@ impl ControlPlane {
         self.get_profile(&project, profile_id).await
     }
     pub async fn put_profile_any(&self, profile_id: &str, state: &Value) -> RenderResult<bool> {
+        // Refreshes the state of a profile created through the API. This is
+        // an UPDATE, not a replace: the row keeps its original expires_at —
+        // going through put_profile would silently make a TTL'd profile
+        // permanent.
         let Some(project_id) = self.profile_project(profile_id).await? else {
             return Ok(false);
         };
-        self.put_profile(&project_id, profile_id, state, None, None)
-            .await?;
-        Ok(true)
+        let clear = Self::validate_state(state)?;
+        let payload = self.encrypt(&format!("{project_id}:{profile_id}"), &clear);
+        let db = self.db.lock().await;
+        let changed = db
+            .execute(
+                "UPDATE profiles SET payload=?1,updated_at=?2 WHERE id=?3 AND project_id=?4",
+                params![payload, now_seconds(), profile_id, project_id],
+            )
+            .map_err(|e| RenderError::internal(e.to_string()))?;
+        Ok(changed == 1)
     }
     pub async fn delete_profile(&self, project_id: &str, profile_id: &str) -> RenderResult<bool> {
         let db = self.db.lock().await;
