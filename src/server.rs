@@ -1482,7 +1482,9 @@ async fn validate_webhook_target(config: &ServerConfig, url: &url::Url) -> Rende
         )
     })?;
     let ips: Vec<std::net::IpAddr> = addresses.map(|addr| addr.ip()).collect();
-    if ips.is_empty() || (!config.allow_private_webhooks && !ips.iter().all(|ip| crate::net_policy::ip_is_public(*ip)))
+    if ips.is_empty()
+        || (!config.allow_private_webhooks
+            && !ips.iter().all(|ip| crate::net_policy::ip_is_public(*ip)))
     {
         return Err(RenderError::new(
             "webhook_url_not_public",
@@ -3903,7 +3905,7 @@ async fn visual_diff_endpoint(
             "current" => current = Some(bytes),
             "pixel_threshold" => {
                 let Ok(text) = std::str::from_utf8(&bytes) else {
-                        return render_error(
+                    return render_error(
                         RenderError::new(
                             "diff_options_invalid",
                             "pixel_threshold must be between 0 and 255",
@@ -3914,7 +3916,7 @@ async fn visual_diff_endpoint(
                     );
                 };
                 let Ok(value) = text.parse::<u8>() else {
-                        return render_error(
+                    return render_error(
                         RenderError::new(
                             "diff_options_invalid",
                             "pixel_threshold must be between 0 and 255",
@@ -3928,7 +3930,7 @@ async fn visual_diff_endpoint(
             }
             "max_difference_ratio" => {
                 let Ok(text) = std::str::from_utf8(&bytes) else {
-                        return render_error(
+                    return render_error(
                         RenderError::new(
                             "diff_options_invalid",
                             "max_difference_ratio must be between 0 and 1",
@@ -3939,7 +3941,7 @@ async fn visual_diff_endpoint(
                     );
                 };
                 let Ok(value) = text.parse::<f64>() else {
-                        return render_error(
+                    return render_error(
                         RenderError::new(
                             "diff_options_invalid",
                             "max_difference_ratio must be between 0 and 1",
@@ -4312,7 +4314,7 @@ async fn compare_baseline(
     let baseline = match control.get_baseline(&project_id, &name).await {
         Ok(Some(b)) => b,
         Ok(None) => {
-                return render_error(
+            return render_error(
                 RenderError::new(
                     "baseline_not_found",
                     "The baseline was not found.",
@@ -4323,7 +4325,7 @@ async fn compare_baseline(
             );
         }
         Err(e) => {
-                return render_error(e, &request_id);
+            return render_error(e, &request_id);
         }
     };
     let permit = match tokio::time::timeout(

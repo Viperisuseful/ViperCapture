@@ -114,13 +114,14 @@ pub fn normalized_origin(target: &str) -> Option<(String, String, u16)> {
     if host.is_empty() {
         return None;
     }
-    let port = parsed
-        .port_or_known_default()
-        .unwrap_or(if matches!(scheme.as_str(), "https" | "wss") {
-            443
-        } else {
-            80
-        });
+    let port =
+        parsed
+            .port_or_known_default()
+            .unwrap_or(if matches!(scheme.as_str(), "https" | "wss") {
+                443
+            } else {
+                80
+            });
     Some((scheme, host, port))
 }
 
@@ -140,15 +141,13 @@ pub async fn resolve_public_origin(host: &str, port: u16) -> bool {
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
     let lookup = tokio::net::lookup_host((bare, port));
-    let resolved = match tokio::time::timeout(
-        Duration::from_secs(DNS_RESOLUTION_TIMEOUT_SECONDS),
-        lookup,
-    )
-    .await
-    {
-        Ok(Ok(iter)) => iter.collect::<Vec<_>>(),
-        _ => return false,
-    };
+    let resolved =
+        match tokio::time::timeout(Duration::from_secs(DNS_RESOLUTION_TIMEOUT_SECONDS), lookup)
+            .await
+        {
+            Ok(Ok(iter)) => iter.collect::<Vec<_>>(),
+            _ => return false,
+        };
     if resolved.is_empty() {
         return false;
     }
@@ -189,7 +188,10 @@ impl PublicUrlValidator {
         };
         let future = {
             let mut inflight = self.inflight.lock().await;
-            let existing = inflight.get(&origin).filter(|f| f.peek().is_none()).cloned();
+            let existing = inflight
+                .get(&origin)
+                .filter(|f| f.peek().is_none())
+                .cloned();
             match existing {
                 Some(running) => Some(running),
                 None => {
@@ -300,7 +302,10 @@ mod tests {
     #[test]
     fn origins_normalize() {
         let origin = normalized_origin("HTTPS://Example.COM./path?q=1").unwrap();
-        assert_eq!(origin, ("https".to_string(), "example.com".to_string(), 443));
+        assert_eq!(
+            origin,
+            ("https".to_string(), "example.com".to_string(), 443)
+        );
         assert!(normalized_origin("about:blank").is_none());
         assert!(normalized_origin("data:text/html,hi").is_none());
         assert!(normalized_origin("ftp://example.com").is_none());
@@ -322,9 +327,11 @@ mod tests {
             &browser,
             &custom,
         );
-        assert!(merged
-            .iter()
-            .any(|(n, v)| n == "Authorization" && v == "secret"));
+        assert!(
+            merged
+                .iter()
+                .any(|(n, v)| n == "Authorization" && v == "secret")
+        );
         // Other origin: colliding header stripped entirely.
         let stripped = routed_headers(
             "https://cdn.example.net/lib.js",
@@ -332,9 +339,11 @@ mod tests {
             &browser,
             &custom,
         );
-        assert!(!stripped
-            .iter()
-            .any(|(n, _)| n.eq_ignore_ascii_case("authorization")));
+        assert!(
+            !stripped
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("authorization"))
+        );
         assert!(stripped.iter().any(|(n, _)| n == "user-agent"));
     }
 }

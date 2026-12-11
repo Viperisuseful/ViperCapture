@@ -274,8 +274,7 @@ impl Drop for ContextGuard {
         if let Some(context) = self.context.take() {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(5), context.close()).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), context.close()).await;
                 });
             }
         }
@@ -541,7 +540,9 @@ fn ensure_dimensions(
             413,
             false,
         )
-        .details(json!({"max_width":limits.max_viewport_width,"max_height":limits.max_viewport_height})));
+        .details(
+            json!({"max_width":limits.max_viewport_width,"max_height":limits.max_viewport_height}),
+        ));
     }
     let pixels = output_width * output_height;
     if pixels > limits.max_pixels {
@@ -1973,10 +1974,10 @@ impl RenderEngine {
             let _ = rx.wait_for(|n| *n == 0).await;
             if blocked_private.load(Ordering::SeqCst) {
                 return Err(RenderError::new(
-                "subresource_not_public",
-                "The page attempted to load a private or non-public subresource.",
-                400,
-                false,
+                    "subresource_not_public",
+                    "The page attempted to load a private or non-public subresource.",
+                    400,
+                    false,
                 ));
             }
         }
@@ -1989,10 +1990,10 @@ impl RenderEngine {
             let _ = rx.wait_for(|n| *n == 0).await;
             if blocked_private.load(Ordering::SeqCst) {
                 return Err(RenderError::new(
-                "subresource_not_public",
-                "The page attempted to load a private or non-public subresource.",
-                400,
-                false,
+                    "subresource_not_public",
+                    "The page attempted to load a private or non-public subresource.",
+                    400,
+                    false,
                 ));
             }
         }
@@ -2012,10 +2013,10 @@ impl RenderEngine {
             let _ = rx.wait_for(|n| *n == 0).await;
             if blocked_private.load(Ordering::SeqCst) {
                 return Err(RenderError::new(
-                "subresource_not_public",
-                "The page attempted to load a private or non-public subresource.",
-                400,
-                false,
+                    "subresource_not_public",
+                    "The page attempted to load a private or non-public subresource.",
+                    400,
+                    false,
                 ));
             }
         }
@@ -2501,10 +2502,7 @@ impl RenderEngine {
             let mut scroll_y = 0.0;
             if !request.full_page && request.clip.is_none() {
                 if let Ok(value) = page
-                    .evaluate::<(), Value>(
-                        "() => ({x: window.scrollX, y: window.scrollY})",
-                        None,
-                    )
+                    .evaluate::<(), Value>("() => ({x: window.scrollX, y: window.scrollY})", None)
                     .await
                 {
                     scroll_x = value.get("x").and_then(Value::as_f64).unwrap_or(0.0);
@@ -2810,7 +2808,7 @@ impl RenderEngine {
             .map(|m| m.len())
             .unwrap_or(0);
         if size == 0 {
-                return Err(RenderError::new(
+            return Err(RenderError::new(
                 "empty_output",
                 "The renderer produced an empty video.",
                 502,
@@ -2818,7 +2816,7 @@ impl RenderEngine {
             ));
         }
         if size as usize > limits.output_bytes {
-                return Err(RenderError::new(
+            return Err(RenderError::new(
                 "output_too_large",
                 "The rendered video exceeds the output limit.",
                 413,

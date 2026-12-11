@@ -197,8 +197,9 @@ fn probe_hardware_encoder(ffmpeg: &Path, format: VideoFormat) -> Option<Hardware
     // The probe encodes a test frame per candidate encoder — far too
     // expensive to repeat on every render, and the answer cannot change
     // while the process lives.
-    static CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<String, Option<HardwareEncoder>>>> =
-        OnceLock::new();
+    static CACHE: OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Option<HardwareEncoder>>>,
+    > = OnceLock::new();
     let cache_key = format!("{}:{format:?}", ffmpeg.display());
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     if let Some(found) = cache.lock().ok().and_then(|c| c.get(&cache_key).cloned()) {

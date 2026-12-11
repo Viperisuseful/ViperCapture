@@ -256,9 +256,7 @@ impl PayloadCipher {
                 #[cfg(not(unix))]
                 {
                     std::fs::write(&path, fresh).map_err(|e| {
-                        RenderError::internal(format!(
-                            "async job key could not be written: {e}"
-                        ))
+                        RenderError::internal(format!("async job key could not be written: {e}"))
                     })?;
                     fresh.to_vec()
                 }
@@ -681,11 +679,7 @@ impl AsyncJobService {
                 // constraint; the loser still gets the original job when the
                 // payloads are identical, and the 409 only when they differ.
                 if let Ok(Some(existing)) = self
-                    .existing(
-                        payload,
-                        idempotency_key,
-                        job.request_fingerprint.clone(),
-                    )
+                    .existing(payload, idempotency_key, job.request_fingerprint.clone())
                     .await
                 {
                     return Ok(existing);
@@ -1092,7 +1086,11 @@ impl AsyncJobService {
                 if matches!(error.code.as_str(), "job_deferred" | "browser_unavailable")
                     && now() < job.queue_expires_at
                 {
-                    let delay = if error.code == "browser_unavailable" { 5 } else { 1 };
+                    let delay = if error.code == "browser_unavailable" {
+                        5
+                    } else {
+                        1
+                    };
                     let available = now() + Duration::seconds(delay);
                     let db = self.inner.db.lock().await;
                     db.execute("UPDATE jobs SET status='queued',started_at=NULL,available_at=?2,attempt_count=MAX(attempt_count-1,0) WHERE id=?1 AND status='running' AND attempt_count=?3",params![job.id,time_text(available),job.attempt_count as i64]).ok();
