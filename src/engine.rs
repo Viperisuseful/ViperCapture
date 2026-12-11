@@ -511,14 +511,20 @@ fn visual_cleanup_script(cleanup: &CleanupOptions) -> Option<String> {
 }
 
 async fn measure_page_dimensions(page: &Page) -> RenderResult<(f64, f64)> {
-    let value: Value = page.evaluate(r#"() => {
+    let value: Value = page
+        .evaluate(
+            r#"() => {
         const doc = document.documentElement;
         const body = document.body;
         return {
-            width: Math.max(doc.scrollWidth, doc.offsetWidth, body?.scrollWidth || 0, body?.offsetWidth || 0),
-            height: Math.max(doc.scrollHeight, doc.offsetHeight, body?.scrollHeight || 0, body?.offsetHeight || 0)
+            width: Math.max(doc.scrollWidth, body?.scrollWidth || 0),
+            height: Math.max(doc.scrollHeight, body?.scrollHeight || 0)
         };
-    }"#, None::<&()>).await.map_err(map_pw)?;
+    }"#,
+            None::<&()>,
+        )
+        .await
+        .map_err(map_pw)?;
     Ok((
         value.get("width").and_then(Value::as_f64).unwrap_or(0.0),
         value.get("height").and_then(Value::as_f64).unwrap_or(0.0),
@@ -2541,7 +2547,7 @@ impl RenderEngine {
         } else if let Some(clip) = &request.clip {
             let (page_width, page_height) = measure_page_dimensions(page).await?;
             if clip.x + clip.width > page_width || clip.y + clip.height > page_height {
-                return Err(RenderError::new("clip_out_of_bounds", "The requested clip extends beyond the rendered document.", 422, false).details(json!({"document_width":page_width.ceil(),"document_height":page_height.ceil()})));
+                return Err(RenderError::new("clip_out_of_bounds", "The requested clip extends beyond the rendered document.", 422, false).details(json!({"document_width":page_width.ceil() as u64,"document_height":page_height.ceil() as u64})));
             }
             width = clip.width;
             height = clip.height;

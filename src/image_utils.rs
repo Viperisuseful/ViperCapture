@@ -57,12 +57,14 @@ pub fn resize_image(image: &DynamicImage, width: Option<u32>, height: Option<u32
     let (target_width, target_height) = match (width, height) {
         (Some(w), Some(h)) => (w, h),
         (Some(w), None) => {
-            let h = round_half_even((source_height as f64) * (w as f64 / source_width as f64))
+            // Python multiplies the exact integers first and divides once;
+            // dividing first loses the low bits and diverges by a pixel.
+            let h = round_half_even((source_height as f64 * w as f64) / source_width as f64)
                 .max(1.0) as u32;
             (w, h)
         }
         (None, Some(h)) => {
-            let w = round_half_even((source_width as f64) * (h as f64 / source_height as f64))
+            let w = round_half_even((source_width as f64 * h as f64) / source_height as f64)
                 .max(1.0) as u32;
             (w, h)
         }
@@ -377,6 +379,15 @@ mod resize_tests {
         let image = DynamicImage::new_rgb8(30, 120);
         let out = resize_image(&image, Some(10), Some(10));
         assert_eq!(out.dimensions(), (2, 10));
+    }
+
+    #[test]
+    fn resize_missing_axis_matches_python_operand_order() {
+        // 120x100 with only width 69 requested: Python computes
+        // round(100 * 69 / 120) = 58 — dividing first would yield 57.
+        let image = DynamicImage::new_rgb8(120, 100);
+        let out = resize_image(&image, Some(69), None);
+        assert_eq!(out.dimensions(), (69, 58));
     }
 
     #[test]
