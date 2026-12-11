@@ -432,7 +432,7 @@ pub struct AsyncJobInner {
     pub artifacts: ArtifactBackend,
     db: Mutex<Connection>,
     notify: Notify,
-    last_maintain: Mutex<std::time::Instant>,
+    last_maintain: Mutex<Option<std::time::Instant>>,
 }
 
 fn open_database(path: &std::path::Path) -> RenderResult<Connection> {
@@ -593,11 +593,10 @@ impl AsyncJobService {
                 artifacts,
                 db: Mutex::new(connection),
                 notify: Notify::new(),
-                last_maintain: Mutex::new(
-                    std::time::Instant::now()
-                        .checked_sub(std::time::Duration::from_secs(3600))
-                        .unwrap_or_else(std::time::Instant::now),
-                ),
+                // None means maintenance has never run, so the first pass is
+                // never throttled — subtracting an hour from Instant is not
+                // representable on every platform.
+                last_maintain: Mutex::new(None),
             }),
         };
         service.requeue_running().await?;
@@ -934,12 +933,14 @@ impl AsyncJobService {
         {
             let mut last = self.inner.last_maintain.lock().await;
             let instant = std::time::Instant::now();
-            if instant.duration_since(*last)
-                < std::time::Duration::from_secs_f64(self.inner.settings.poll_seconds)
-            {
-                return;
+            if let Some(previous) = *last {
+                if instant.duration_since(previous)
+                    < std::time::Duration::from_secs_f64(self.inner.settings.poll_seconds)
+                {
+                    return;
+                }
             }
-            *last = instant;
+            *last = Some(instant);
         }
         let artifact_keys = {
             let db = self.inner.db.lock().await;
