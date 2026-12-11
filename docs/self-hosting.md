@@ -4,7 +4,7 @@ This repository holds the MIT-licensed rendering engine, web UI, CLI, desktop ca
 
 ## Install locally
 
-Install a Rust toolchain (1.95 or newer, from [rustup.rs](https://rustup.rs)) and a full FFmpeg build from your operating system package manager or the [FFmpeg download page](https://ffmpeg.org/download.html). Verify that `ffmpeg -encoders` lists `libvpx`, `libvpx-vp9`, and `libx264` (or set `VIPERCAPTURE_FFMPEG` to point to a full FFmpeg binary). Hardware GPU video encoding also requires the matching vendor encoder and driver. The Docker image includes FFmpeg and all browser runtime libraries.
+The installers set up Rust 1.95 or newer through [rustup](https://rustup.rs) when it is missing (with the Visual Studio C++ Build Tools on Windows; Linux needs a C compiler and macOS the Xcode Command Line Tools). Install a full FFmpeg build from your operating system package manager or the [FFmpeg download page](https://ffmpeg.org/download.html). Verify that `ffmpeg -encoders` lists `libvpx`, `libvpx-vp9`, and `libx264` (or set `VIPERCAPTURE_FFMPEG` to point to a full FFmpeg binary). Hardware GPU video encoding also requires the matching vendor encoder and driver. The Docker image includes FFmpeg and all browser runtime libraries.
 
 On Linux or macOS:
 
