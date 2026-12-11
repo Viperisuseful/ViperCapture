@@ -47,6 +47,10 @@ jobs:
             libatomic1 libevent-2.1-7 libavif13
       - name: Check formatting
         run: cargo fmt --check
+      - name: Check installer toolchain setup and upgrade bridge
+        run: |
+          VIPERCAPTURE_TOOLCHAIN_ONLY=1 bash scripts/install.sh
+          python3 -m py_compile launch.py
       - name: Clippy
         run: cargo clippy -p vipercapture --all-targets -- -D clippy::correctness
       - name: Test
@@ -144,6 +148,11 @@ jobs:
           if (-not $binDir) { throw 'ffmpeg.exe not found in extracted archive.' }
           Add-Content -Path $env:GITHUB_PATH -Value $binDir
           & (Join-Path $binDir 'ffmpeg.exe') -version
+      - name: Check installer toolchain setup
+        shell: powershell
+        env:
+          VIPERCAPTURE_TOOLCHAIN_ONLY: "1"
+        run: .\scripts\install.ps1
       - name: Test
         run: cargo test -p vipercapture
       - name: Build release

@@ -42,7 +42,7 @@ On Windows PowerShell:
 irm https://raw.githubusercontent.com/Viperisuseful/ViperCapture/master/scripts/install.ps1 | iex
 ```
 
-Both installers build the Rust binary from source with Cargo (install Rust 1.95 or newer from [rustup.rs](https://rustup.rs) if needed), place `vipercapture` in `~/.local/bin` on Linux/macOS or `%USERPROFILE%\.vipercapture\bin` on Windows (updating your user `PATH`), and run `vipercapture install-browsers` to download Chromium, Firefox, and WebKit. For a zero-build setup, use the Docker image instead.
+Both installers build the Rust binary from source with Cargo. If Rust 1.95 or newer is missing, they install it through [rustup](https://rustup.rs) first, along with the Visual Studio C++ Build Tools on Windows (Linux needs a C compiler such as `build-essential`; macOS needs the Xcode Command Line Tools). They then place `vipercapture` in `~/.local/bin` on Linux/macOS or `%USERPROFILE%\.vipercapture\bin` on Windows (updating your user `PATH`), and run `vipercapture install-browsers` to download Chromium, Firefox, and WebKit. For a zero-build setup, use the Docker image instead.
 
 Run `vipercapture serve` (or `vipercapture` with no arguments). It starts the API at `http://127.0.0.1:8787/v1` and serves the web UI at `http://127.0.0.1:8787`. If you also build the companion `vipercapture-gui` binary (`cargo build --release -p vipercapture-gui`), `vipercapture gui` opens the GPU-accelerated desktop capture studio on Linux, macOS, and Windows.
 
@@ -60,6 +60,8 @@ Run `vipercapture serve` (or `vipercapture` with no arguments). It starts the AP
 | `vipercapture gui` | Open the GPU-accelerated desktop capture studio (requires `vipercapture-gui`). |
 | `vipercapture kill` | Stop a running local ViperCapture server gracefully. |
 | `vipercapture --version` (`-V`) | Print the installed ViperCapture version. |
+
+Upgrading from 1.1.x: run `vipercapture update` as before. The next `vipercapture` command sets up Rust if needed, builds the Rust binary once, and then runs it. After that, `vipercapture update` rebuilds from the latest source.
 
 ### Docker
 

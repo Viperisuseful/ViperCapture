@@ -29,7 +29,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{RwLock, Semaphore};
-use tower_http::services::ServeDir;
 use uuid::Uuid;
 
 pub const APP_VERSION: &str = include_str!("../VERSION");
@@ -947,16 +946,61 @@ async fn openapi() -> Response {
     ([(header::CONTENT_TYPE, "application/json")], OPENAPI_JSON).into_response()
 }
 
-async fn index() -> Response {
-    let built = PathBuf::from("static/app/index.html");
-    let path = if built.exists() {
-        built
+mod web_console {
+    include!(concat!(env!("OUT_DIR"), "/web_console.rs"));
+}
+
+fn embedded_static(path: &str) -> Option<&'static [u8]> {
+    web_console::STATIC_FILES
+        .binary_search_by(|(name, _)| (*name).cmp(path))
+        .ok()
+        .map(|index| web_console::STATIC_FILES[index].1)
+}
+
+/// Serve compiled-in web console bytes with a content-derived ETag so
+/// browsers revalidate instead of refetching unchanged assets.
+fn embedded_response(path: &str, bytes: &'static [u8], request_headers: &HeaderMap) -> Response {
+    let etag = format!("\"{}\"", &hex::encode(sha2::Sha256::digest(bytes))[..32]);
+    let matches = request_headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|tag| tag.trim() == etag || tag.trim() == "*")
+        });
+    if matches {
+        return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response();
+    }
+    let mime = mime_guess::from_path(path).first_or_octet_stream();
+    let content_type = if mime.type_() == mime_guess::mime::TEXT
+        || mime.subtype() == mime_guess::mime::JAVASCRIPT
+    {
+        format!("{mime}; charset=utf-8")
     } else {
-        PathBuf::from("templates/index.html")
+        mime.to_string()
     };
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], bytes).into_response(),
-        Err(_) => (StatusCode::NOT_FOUND, "frontend not found").into_response(),
+    (
+        [(header::CONTENT_TYPE, content_type), (header::ETAG, etag)],
+        bytes,
+    )
+        .into_response()
+}
+
+async fn index(request_headers: HeaderMap) -> Response {
+    match embedded_static("app/index.html").or(web_console::FALLBACK_INDEX) {
+        Some(bytes) => embedded_response("index.html", bytes, &request_headers),
+        None => (StatusCode::NOT_FOUND, "frontend not found").into_response(),
+    }
+}
+
+async fn static_asset(
+    axum::extract::Path(path): axum::extract::Path<String>,
+    request_headers: HeaderMap,
+) -> Response {
+    match embedded_static(&path) {
+        Some(bytes) => embedded_response(&path, bytes, &request_headers),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -4550,7 +4594,7 @@ pub fn router(state: AppState) -> Router {
         .route("/local/presets/{*name}", delete(delete_local_preset))
         .route("/local/gpu-mode", post(set_local_gpu_mode))
         .route("/", get(index))
-        .nest_service("/static", ServeDir::new("static"))
+        .route("/static/{*path}", get(static_asset))
         .fallback(not_found_fallback)
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(
