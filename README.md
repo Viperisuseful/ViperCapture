@@ -68,7 +68,7 @@ Upgrading from 1.1.x: run `vipercapture update` as before. The next `vipercaptur
 Run the published image (the container listens on port `8000` and stores data in `/data`):
 
 ```bash
-docker run --rm --init -p 127.0.0.1:8000:8000 -v vipercapture-data:/data ghcr.io/viperisuseful/vipercapture:1.2.0
+docker run --rm --init -p 127.0.0.1:8000:8000 -v vipercapture-data:/data ghcr.io/viperisuseful/vipercapture:1.2.1
 ```
 
 Or build and run with Compose from a clone of this repository:
