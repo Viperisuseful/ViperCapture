@@ -66,7 +66,7 @@ Run `vipercapture serve` (or `vipercapture` with no arguments). It starts the AP
 Run the published image (the container listens on port `8000` and stores data in `/data`):
 
 ```bash
-docker run --rm --init -p 127.0.0.1:8000:8000 -v vipercapture-data:/data ghcr.io/viperisuseful/vipercapture:1.1.4
+docker run --rm --init -p 127.0.0.1:8000:8000 -v vipercapture-data:/data ghcr.io/viperisuseful/vipercapture:1.2.0
 ```
 
 Or build and run with Compose from a clone of this repository:
