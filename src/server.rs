@@ -612,10 +612,24 @@ async fn security_headers_middleware(
         } else {
             ("limit_exceeded", "The request exceeds an allowed limit.")
         };
-        return crate::error::response_with_request_id(
+        // The replacement document still carries the security headers set
+        // above, and a 405 keeps the Allow header axum computed.
+        let allow = response.headers().get(axum::http::header::ALLOW).cloned();
+        let mut reshaped = crate::error::response_with_request_id(
             &RenderError::new(code, message, status.as_u16(), false),
             &request_id,
         );
+        let headers = reshaped.headers_mut();
+        headers
+            .entry(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+            .or_insert(HeaderValue::from_static("nosniff"));
+        headers
+            .entry(axum::http::header::CONTENT_SECURITY_POLICY)
+            .or_insert(HeaderValue::from_static("frame-ancestors 'none'"));
+        if let Some(allow) = allow {
+            headers.insert(axum::http::header::ALLOW, allow);
+        }
+        return reshaped;
     }
     response
 }
@@ -684,7 +698,9 @@ struct LeaseReleaseGuard {
 impl LeaseReleaseGuard {
     async fn release_now(mut self) {
         // Borrow rather than take: if the future is dropped mid-release the
-        // guard still holds the project and Drop completes the release.
+        // guard still holds the project and Drop pops another lease id. The
+        // ids within a project are interchangeable, so the end state matches
+        // a single completed release either way.
         if let Some(project) = self.project.as_ref() {
             self.control.release(project).await;
         }

@@ -1706,6 +1706,29 @@ impl RenderEngine {
             context.add_init_script(&script).await.map_err(map_pw)?;
         }
         if !request.network.cookies.is_empty() {
+            // Hosted mode confines cookies to the requested site — the same
+            // cookie_domain_not_allowed check Python runs — so one tenant
+            // cannot plant credentials for a domain they do not control.
+            if self.options.hosted {
+                let target_host = url::Url::parse(&target_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                    .unwrap_or_default();
+                for cookie in &request.network.cookies {
+                    let normalized = cookie.domain.trim_start_matches('.').to_ascii_lowercase();
+                    let allowed = target_host == normalized
+                        || (!normalized.is_empty()
+                            && target_host.ends_with(&format!(".{normalized}")));
+                    if !allowed {
+                        return Err(RenderError::new(
+                            "cookie_domain_not_allowed",
+                            "Cookies may target only the requested site in hosted security mode.",
+                            403,
+                            false,
+                        ));
+                    }
+                }
+            }
             let cookies: Vec<PwCookie> = request
                 .network
                 .cookies
