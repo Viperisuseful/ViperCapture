@@ -34,6 +34,21 @@ pub fn image_dimensions(bytes: &[u8]) -> RenderResult<(u32, u32)> {
 /// source — the same contract Pillow's `thumbnail()` gives the Python engine.
 /// Capping at the source size is also the memory-safety boundary: a hostile
 /// `width`/`height` pair can never allocate more than the capture itself.
+/// Python's round(): halves go to the even neighbor, not away from zero.
+fn round_half_even(value: f64) -> f64 {
+    let floor = value.floor();
+    let fraction = value - floor;
+    if fraction < 0.5 {
+        floor
+    } else if fraction > 0.5 {
+        floor + 1.0
+    } else if (floor as u64) % 2 == 0 {
+        floor
+    } else {
+        floor + 1.0
+    }
+}
+
 pub fn resize_image(image: &DynamicImage, width: Option<u32>, height: Option<u32>) -> DynamicImage {
     if width.is_none() && height.is_none() {
         return image.clone();
@@ -42,27 +57,49 @@ pub fn resize_image(image: &DynamicImage, width: Option<u32>, height: Option<u32
     let (target_width, target_height) = match (width, height) {
         (Some(w), Some(h)) => (w, h),
         (Some(w), None) => {
-            let h = ((source_height as f64) * (w as f64 / source_width as f64))
-                .round()
+            let h = round_half_even((source_height as f64) * (w as f64 / source_width as f64))
                 .max(1.0) as u32;
             (w, h)
         }
         (None, Some(h)) => {
-            let w = ((source_width as f64) * (h as f64 / source_height as f64))
-                .round()
+            let w = round_half_even((source_width as f64) * (h as f64 / source_height as f64))
                 .max(1.0) as u32;
             (w, h)
         }
         _ => unreachable!(),
     };
-    // Pillow's thumbnail(): the image fits within the requested box with its
-    // aspect ratio intact and is never enlarged. Clamping each axis on its
-    // own would distort whenever both dimensions are given.
-    let scale = (target_width as f64 / source_width as f64)
-        .min(target_height as f64 / source_height as f64)
-        .min(1.0);
-    let final_width = ((source_width as f64) * scale).round().max(1.0) as u32;
-    let final_height = ((source_height as f64) * scale).round().max(1.0) as u32;
+    // Pillow's thumbnail() exactly: never upscale; compare the box aspect
+    // against the source aspect to find the constrained axis, derive the
+    // other axis, and pick floor or ceil by whichever ratio lands closer to
+    // the source aspect — ties go to the floor, as Python's min() does.
+    if target_width >= source_width && target_height >= source_height {
+        return image.clone();
+    }
+    fn round_aspect(number: f64, closer: impl Fn(u32) -> f64) -> u32 {
+        let floor = number.floor() as u32;
+        let ceil = number.ceil() as u32;
+        let chosen = if closer(floor) <= closer(ceil) {
+            floor
+        } else {
+            ceil
+        };
+        chosen.max(1)
+    }
+    let aspect = source_width as f64 / source_height as f64;
+    let (mut final_width, mut final_height) = (target_width, target_height);
+    if target_width as f64 / target_height as f64 >= aspect {
+        let box_h = target_height as f64;
+        final_width = round_aspect(box_h * aspect, |n| (aspect - n as f64 / box_h).abs());
+    } else {
+        let box_w = target_width as f64;
+        final_height = round_aspect(box_w / aspect, |n| {
+            if n == 0 {
+                0.0
+            } else {
+                (aspect - box_w / n as f64).abs()
+            }
+        });
+    }
     if final_width == source_width && final_height == source_height {
         image.clone()
     } else {
@@ -331,6 +368,15 @@ mod resize_tests {
         let image = DynamicImage::new_rgb8(1000, 500);
         let out = resize_image(&image, Some(800), Some(1000));
         assert_eq!(out.dimensions(), (800, 400));
+    }
+
+    #[test]
+    fn resize_aspect_tie_goes_to_floor_like_pillow() {
+        // Pillow: 30x120 into a 10x10 box is 2x10 — floor and ceil are
+        // equidistant from the source aspect and the tie breaks downward.
+        let image = DynamicImage::new_rgb8(30, 120);
+        let out = resize_image(&image, Some(10), Some(10));
+        assert_eq!(out.dimensions(), (2, 10));
     }
 
     #[test]

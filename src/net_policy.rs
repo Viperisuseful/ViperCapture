@@ -70,7 +70,22 @@ fn ipv6_is_public(ip: Ipv6Addr) -> bool {
         return false; // 2001:db8::/32 documentation
     }
     if seg[0] == 0x2001 && seg[1] < 0x0200 {
-        return false; // 2001::/23 special-use: teredo, benchmarking, orchid
+        // 2001::/23 special-use: teredo, benchmarking, orchid — except the
+        // sub-allocations python's is_global treats as genuinely global.
+        let carved_global = (seg[1] == 0x0001
+            && seg[2] == 0
+            && seg[3] == 0
+            && seg[4] == 0
+            && seg[5] == 0
+            && seg[6] == 0
+            && (seg[7] == 1 || seg[7] == 2))
+            || seg[1] == 0x0003
+            || (seg[1] == 0x0004 && seg[2] == 0x0112)
+            || (seg[1] & 0xfff0) == 0x0020
+            || (seg[1] & 0xfff0) == 0x0030;
+        if !carved_global {
+            return false;
+        }
     }
     if seg[0] == 0x2002 {
         return false; // 2002::/16 6to4 (embeds an IPv4 address)
@@ -326,6 +341,15 @@ mod tests {
         // block ends before 2001:200::, and 3fff::/20 is not 3000::/4.
         assert!(ip_is_public("2001:4860:4860::8888".parse().unwrap()));
         assert!(ip_is_public("2001:200::1".parse().unwrap()));
+        // The python-global carve-outs inside 2001::/23 stay reachable.
+        assert!(ip_is_public("2001:1::1".parse().unwrap()));
+        assert!(ip_is_public("2001:1::2".parse().unwrap()));
+        assert!(ip_is_public("2001:3::1".parse().unwrap()));
+        assert!(ip_is_public("2001:4:112::1".parse().unwrap()));
+        assert!(ip_is_public("2001:20::1".parse().unwrap()));
+        assert!(ip_is_public("2001:30::1".parse().unwrap()));
+        assert!(!ip_is_public("2001:5::1".parse().unwrap()));
+        assert!(!ip_is_public("2001:10::1".parse().unwrap()));
     }
 
     #[test]

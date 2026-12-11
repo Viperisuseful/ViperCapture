@@ -582,8 +582,8 @@ fn ensure_full_page(
             json!({"max_width":limits.max_viewport_width,"max_height":limits.max_viewport_height});
         if width > viewport_width {
             details.as_object_mut().expect("details object").extend([
-                ("page_width".into(), json!(width.ceil())),
-                ("viewport_width".into(), json!(viewport_width.ceil())),
+                ("page_width".into(), json!(width.ceil() as u64)),
+                ("viewport_width".into(), json!(viewport_width.ceil() as u64)),
                 ("suggested_action".into(), json!("preserve_viewport_width")),
             ]);
         }
@@ -1530,26 +1530,38 @@ impl RenderEngine {
         .await;
         if self.options.hosted {
             // Drain validations still in flight before reading the flag. The
-            // cap exists only for a pipeline whose dropped future orphaned a
-            // validation; DNS resolution itself is bounded well below it.
-            let mut rx = hosted_inflight_rx.clone();
-            let _ = tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|n| *n == 0)).await;
-            if blocked_private.load(Ordering::SeqCst) {
-                let private_error = || {
-                    RenderError::new(
+            // drain is fail-closed: a cap expiry or a closed channel with a
+            // non-zero count means a validation's outcome is unknown, and an
+            // unproven render must not succeed. Python waits indefinitely;
+            // the cap here only converts that hang into a failure, never
+            // into a pass.
+            let mut rx_wait = hosted_inflight_rx.clone();
+            let rx = hosted_inflight_rx.clone();
+            let drain_outcome =
+                tokio::time::timeout(Duration::from_secs(10), rx_wait.wait_for(|n| *n == 0)).await;
+            let drained = match drain_outcome {
+                Ok(Ok(_)) => true,
+                // A closed channel means no validation is still running —
+                // unless one was dropped mid-check, which the count shows.
+                Ok(Err(_)) => *rx.borrow() == 0,
+                Err(_) => false,
+            };
+            // A flagged or unproven render is the same outcome regardless of
+            // how the pipeline itself ended: the capture cannot be trusted,
+            // so the network-policy error replaces success, timeout, and any
+            // other failure. Pre-navigation errors can never be masked this
+            // way because no validations exist to be pending or lost yet.
+            let flagged = blocked_private.load(Ordering::SeqCst);
+            if flagged || !drained {
+                let already =
+                    matches!(&result, Ok(Err(error)) if error.code == "subresource_not_public");
+                if !already {
+                    return Err(RenderError::new(
                         "subresource_not_public",
                         "The page attempted to load a private or non-public subresource.",
                         400,
                         false,
-                    )
-                };
-                match &result {
-                    Ok(Err(error)) if error.code != "subresource_not_public" => {
-                        return Err(private_error());
-                    }
-                    Ok(Ok(_)) => return Err(private_error()),
-                    Err(_) => return Err(private_error()),
-                    _ => {}
+                    ));
                 }
             }
         }

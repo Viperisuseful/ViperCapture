@@ -583,12 +583,16 @@ async fn security_headers_middleware(
     request: AxumRequest<axum::body::Body>,
     next: Next,
 ) -> Response {
-    let request_id = request
-        .extensions()
-        .get::<RequestId>()
-        .map(|v| v.0.clone())
-        .unwrap_or_else(|| "req_invalid".into());
     let mut response = next.run(request).await;
+    // This middleware is outermost, so the RequestId extension does not
+    // exist yet on the way in — but the inner request-id middleware always
+    // stamps the header on the way out.
+    let request_id = response
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("req_invalid")
+        .to_string();
     let headers = response.headers_mut();
     headers
         .entry(axum::http::header::X_CONTENT_TYPE_OPTIONS)
@@ -1372,9 +1376,12 @@ async fn render_job_payload(
     });
     let result = render_job_payload_inner(state.clone(), payload, job.clone()).await;
     if let Some(guard) = guard.as_mut() {
-        if let Some(lease) = guard.lease.take() {
+        // Clone rather than take: if the future is dropped mid-release the
+        // guard still holds the lease and Drop completes the release.
+        if let Some(lease) = guard.lease.clone() {
             guard.control.clone().release_lease(lease).await;
         }
+        guard.lease = None;
     }
     result
 }
