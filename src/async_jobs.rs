@@ -179,6 +179,33 @@ pub struct PayloadCipher {
     key: [u8; 32],
 }
 impl PayloadCipher {
+    /// Read key material without following symlinks: the file is the root of
+    /// trust for every queued job, so a swapped-in link must not redirect it.
+    #[cfg(unix)]
+    fn read_key_material(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "async job key is not a regular file",
+            ));
+        }
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    #[cfg(not(unix))]
+    fn read_key_material(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+        std::fs::read(path)
+    }
+
     pub fn for_data_dir(data_dir: &std::path::Path) -> RenderResult<Self> {
         let supplied = std::env::var("VIPERCAPTURE_JOB_SECRET").unwrap_or_default();
         if !supplied.is_empty() {
@@ -202,7 +229,7 @@ impl PayloadCipher {
         // material (at least 32 bytes) and the cipher key is
         // sha256(PAYLOAD_VERSION + material), so a data directory upgrades
         // in place without losing queued jobs or pending webhooks.
-        let material = match std::fs::read(&path) {
+        let material = match Self::read_key_material(&path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let mut fresh = [0u8; 32];
@@ -234,12 +261,17 @@ impl PayloadCipher {
                     match std::fs::hard_link(&temporary, &path) {
                         Ok(()) => {
                             let _ = std::fs::remove_file(&temporary);
+                            // fsync the directory so the linked name itself is
+                            // durable, not just the bytes it points at.
+                            if let Ok(dir) = std::fs::File::open(data_dir) {
+                                let _ = dir.sync_all();
+                            }
                             fresh.to_vec()
                         }
                         Err(_) if path.exists() => {
                             // Lost the race: adopt the winner's key.
                             let _ = std::fs::remove_file(&temporary);
-                            std::fs::read(&path).map_err(|e| {
+                            Self::read_key_material(&path).map_err(|e| {
                                 RenderError::internal(format!(
                                     "async job key could not be read: {e}"
                                 ))
@@ -562,7 +594,9 @@ impl AsyncJobService {
                 db: Mutex::new(connection),
                 notify: Notify::new(),
                 last_maintain: Mutex::new(
-                    std::time::Instant::now() - std::time::Duration::from_secs(3600),
+                    std::time::Instant::now()
+                        .checked_sub(std::time::Duration::from_secs(3600))
+                        .unwrap_or_else(std::time::Instant::now),
                 ),
             }),
         };
@@ -1083,7 +1117,12 @@ impl AsyncJobService {
                 // JobDeferred semantics: concurrency saturation and a browser
                 // that is still starting are queue conditions, not attempt
                 // failures — the job goes back without spending an attempt.
+                // retryable matters: a browser that was never installed also
+                // reports browser_unavailable, and deferring that forever
+                // would keep the job circling until its queue expiry instead
+                // of failing the way Python does.
                 if matches!(error.code.as_str(), "job_deferred" | "browser_unavailable")
+                    && error.retryable
                     && now() < job.queue_expires_at
                 {
                     let delay = if error.code == "browser_unavailable" {

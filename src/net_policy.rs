@@ -69,11 +69,20 @@ fn ipv6_is_public(ip: Ipv6Addr) -> bool {
     if seg[0] == 0x2001 && seg[1] == 0x0db8 {
         return false; // 2001:db8::/32 documentation
     }
-    if seg[0] == 0x2001 && seg[1] == 0x0000 {
-        return false; // 2001::/32 teredo
+    if seg[0] == 0x2001 && seg[1] < 0x0200 {
+        return false; // 2001::/23 special-use: teredo, benchmarking, orchid
     }
-    if seg[0] == 0x2001 && seg[1] == 0x0002 && (seg[2] & 0x8000) == 0 {
-        return false; // 2001:2::/48 benchmarking
+    if seg[0] == 0x2002 {
+        return false; // 2002::/16 6to4 (embeds an IPv4 address)
+    }
+    if seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 {
+        return false; // 100::/64 discard only
+    }
+    if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
+        return false; // 64:ff9b:1::/48 local-use NAT64
+    }
+    if seg[0] == 0x3fff && seg[1] < 0x1000 {
+        return false; // 3fff::/20 documentation
     }
     true
 }
@@ -139,13 +148,21 @@ pub async fn resolve_public_origin(host: &str, port: u16) -> bool {
     let bare = host
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-    let lookup = tokio::net::lookup_host((bare, port));
+        .unwrap_or(host)
+        .to_string();
+    // getaddrinfo runs on the blocking pool; when the wait times out the
+    // thread itself keeps going, so the permit moves inside and the slot is
+    // held until resolution truly finishes — matching Python's semaphore.
+    let lookup = tokio::task::spawn_blocking(move || {
+        let _permit = _permit;
+        use std::net::ToSocketAddrs;
+        (bare.as_str(), port).to_socket_addrs()
+    });
     let resolved =
         match tokio::time::timeout(Duration::from_secs(DNS_RESOLUTION_TIMEOUT_SECONDS), lookup)
             .await
         {
-            Ok(Ok(iter)) => iter.collect::<Vec<_>>(),
+            Ok(Ok(Ok(iter))) => iter.collect::<Vec<_>>(),
             _ => return false,
         };
     if resolved.is_empty() {
@@ -297,6 +314,18 @@ mod tests {
         // NAT64 with an embedded private IPv4 is not public.
         assert!(!ip_is_public("64:ff9b::a00:1".parse().unwrap()));
         assert!(ip_is_public("64:ff9b::808:808".parse().unwrap()));
+        // The remaining special-use ranges python's is_global rejects.
+        assert!(!ip_is_public("64:ff9b:1::1".parse().unwrap()));
+        assert!(!ip_is_public("2002::1".parse().unwrap()));
+        assert!(!ip_is_public("100::1".parse().unwrap()));
+        assert!(!ip_is_public("2001::1".parse().unwrap()));
+        assert!(!ip_is_public("2001:1ff::1".parse().unwrap()));
+        assert!(!ip_is_public("3fff::1".parse().unwrap()));
+        assert!(!ip_is_public("3fff:fff::1".parse().unwrap()));
+        // Real global unicast must stay reachable: the 2001::/23 special-use
+        // block ends before 2001:200::, and 3fff::/20 is not 3000::/4.
+        assert!(ip_is_public("2001:4860:4860::8888".parse().unwrap()));
+        assert!(ip_is_public("2001:200::1".parse().unwrap()));
     }
 
     #[test]

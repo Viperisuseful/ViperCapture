@@ -55,14 +55,20 @@ pub fn resize_image(image: &DynamicImage, width: Option<u32>, height: Option<u32
         }
         _ => unreachable!(),
     };
-    let target_width = target_width.min(source_width);
-    let target_height = target_height.min(source_height);
-    if target_width == source_width && target_height == source_height {
+    // Pillow's thumbnail(): the image fits within the requested box with its
+    // aspect ratio intact and is never enlarged. Clamping each axis on its
+    // own would distort whenever both dimensions are given.
+    let scale = (target_width as f64 / source_width as f64)
+        .min(target_height as f64 / source_height as f64)
+        .min(1.0);
+    let final_width = ((source_width as f64) * scale).round().max(1.0) as u32;
+    let final_height = ((source_height as f64) * scale).round().max(1.0) as u32;
+    if final_width == source_width && final_height == source_height {
         image.clone()
     } else {
         image.resize_exact(
-            target_width,
-            target_height,
+            final_width,
+            final_height,
             image::imageops::FilterType::Lanczos3,
         )
     }
@@ -171,15 +177,10 @@ pub fn process_image(
             false,
         )
     })?;
-    if let (Some(w), Some(h)) = (width, height) {
-        enforce_pixels(w, h, max_pixels)?;
-    } else {
-        enforce_pixels(
-            width.unwrap_or(decoded.width()).min(decoded.width()),
-            height.unwrap_or(decoded.height()).min(decoded.height()),
-            max_pixels,
-        )?;
-    }
+    // No pre-allocation pixel check against the requested box: resizing
+    // never upscales, so the output cannot exceed the decoded source the
+    // process already holds, and the post-resize enforce below applies the
+    // account limit to what is actually produced.
     let resized = resize_image(&decoded, width, height);
     enforce_pixels(resized.width(), resized.height(), max_pixels)?;
     let encoded = encode_image(&resized, format, quality, optimize_for_speed)?;
@@ -209,9 +210,6 @@ pub fn generate_thumbnail(
             false,
         )
     })?;
-    if let (Some(w), Some(h)) = (options.width, options.height) {
-        enforce_pixels(w, h, max_pixels)?;
-    }
     let resized = resize_image(&decoded, options.width, options.height);
     enforce_pixels(resized.width(), resized.height(), max_pixels)?;
     let encoded = encode_image(&resized, format, quality, false)?;
@@ -320,4 +318,32 @@ pub fn enforce_pixels(width: u32, height: u32, max_pixels: u64) -> RenderResult<
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::*;
+
+    #[test]
+    fn resize_fits_within_box_preserving_aspect() {
+        // Pillow thumbnail() semantics: 1000x500 into an 800x1000 box is
+        // 800x400 — fitted, never distorted, never upscaled.
+        let image = DynamicImage::new_rgb8(1000, 500);
+        let out = resize_image(&image, Some(800), Some(1000));
+        assert_eq!(out.dimensions(), (800, 400));
+    }
+
+    #[test]
+    fn resize_never_upscales() {
+        let image = DynamicImage::new_rgb8(100, 50);
+        let out = resize_image(&image, Some(800), Some(800));
+        assert_eq!(out.dimensions(), (100, 50));
+    }
+
+    #[test]
+    fn resize_single_axis_derives_the_other() {
+        let image = DynamicImage::new_rgb8(1000, 500);
+        let out = resize_image(&image, Some(500), None);
+        assert_eq!(out.dimensions(), (500, 250));
+    }
 }

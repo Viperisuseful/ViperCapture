@@ -609,7 +609,7 @@ async fn security_headers_middleware(
             ("limit_exceeded", "The request exceeds an allowed limit.")
         };
         return crate::error::response_with_request_id(
-            &RenderError::new(code, message, status.as_u16(), status.as_u16() == 413),
+            &RenderError::new(code, message, status.as_u16(), false),
             &request_id,
         );
     }
@@ -679,9 +679,12 @@ struct LeaseReleaseGuard {
 
 impl LeaseReleaseGuard {
     async fn release_now(mut self) {
-        if let Some(project) = self.project.take() {
-            self.control.release(&project).await;
+        // Borrow rather than take: if the future is dropped mid-release the
+        // guard still holds the project and Drop completes the release.
+        if let Some(project) = self.project.as_ref() {
+            self.control.release(project).await;
         }
+        self.project = None;
     }
 }
 
@@ -692,6 +695,27 @@ impl Drop for LeaseReleaseGuard {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
                     control.release(&project).await;
+                });
+            }
+        }
+    }
+}
+
+/// Same protection for async-job worker leases: a cancelled job's future is
+/// dropped by the worker, and without the guard its lease would linger until
+/// expiry and count against the project's concurrency the whole time.
+struct WorkerLeaseGuard {
+    control: std::sync::Arc<crate::control_plane::ControlPlane>,
+    lease: Option<crate::control_plane::Lease>,
+}
+
+impl Drop for WorkerLeaseGuard {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            let control = self.control.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    control.release_lease(lease).await;
                 });
             }
         }
@@ -1342,9 +1366,15 @@ async fn render_job_payload(
     } else {
         None
     };
+    let mut guard = project_lease.map(|(control, lease)| WorkerLeaseGuard {
+        control,
+        lease: Some(lease),
+    });
     let result = render_job_payload_inner(state.clone(), payload, job.clone()).await;
-    if let Some((control, lease)) = project_lease {
-        control.release_lease(lease).await;
+    if let Some(guard) = guard.as_mut() {
+        if let Some(lease) = guard.lease.take() {
+            guard.control.clone().release_lease(lease).await;
+        }
     }
     result
 }
@@ -3001,11 +3031,16 @@ fn control_unavailable() -> RenderError {
     )
 }
 fn require_admin(state: &AppState, auth: &AuthContext) -> RenderResult<Arc<ControlPlane>> {
+    // Python checks the control plane first and answers 401, not 403: the
+    // caller's credentials are missing or wrong, never merely insufficient.
+    if state.control.is_none() {
+        return Err(control_unavailable());
+    }
     if !auth.is_admin {
         return Err(RenderError::new(
-            "admin_required",
-            "The admin bearer token is required.",
-            403,
+            "admin_unauthorized",
+            "A valid administrator token is required.",
+            401,
             false,
         ));
     }
@@ -4503,8 +4538,8 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             http_metrics_middleware,
         ))
-        .layer(middleware::from_fn(security_headers_middleware))
         .layer(middleware::from_fn(request_id_middleware))
+        .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state)
 }
 
@@ -4557,6 +4592,8 @@ pub async fn serve(config: ServerConfig) -> Result<(), Box<dyn std::error::Error
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
+                // mode() only bites at creation; a pre-existing looser file
+                // still needs its permissions tightened.
                 let _ = std::fs::OpenOptions::new()
                     .write(true)
                     .create(true)
@@ -4567,6 +4604,10 @@ pub async fn serve(config: ServerConfig) -> Result<(), Box<dyn std::error::Error
                         use std::io::Write;
                         file.write_all(token.as_bytes())
                     });
+                let _ = std::fs::set_permissions(
+                    &path,
+                    std::os::unix::fs::PermissionsExt::from_mode(0o600),
+                );
             }
             #[cfg(not(unix))]
             {

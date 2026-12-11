@@ -255,12 +255,17 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// life of the browser.
 struct ContextGuard {
     context: Option<BrowserContext>,
+    // Playwright finalizes recorded videos when the context closes, so the
+    // recording workspace must outlive that close even when the close only
+    // happens inside the spawned drop task.
+    keepalive: Option<tempfile::TempDir>,
 }
 
 impl ContextGuard {
     fn new(context: &BrowserContext) -> Self {
         Self {
             context: Some(context.clone()),
+            keepalive: None,
         }
     }
 
@@ -271,9 +276,11 @@ impl ContextGuard {
 
 impl Drop for ContextGuard {
     fn drop(&mut self) {
+        let keepalive = self.keepalive.take();
         if let Some(context) = self.context.take() {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
+                    let _keepalive = keepalive;
                     let _ = tokio::time::timeout(Duration::from_secs(5), context.close()).await;
                 });
             }
@@ -557,12 +564,37 @@ fn ensure_dimensions(
     Ok(())
 }
 
+/// Python's ensure_full_page_dimensions: the width is checked against the
+/// larger of the two viewport limits rather than the sorted pair — a tall
+/// page is exactly what a full-page capture is for, so its height answers to
+/// max_full_page_height instead of the viewport height limit.
 fn ensure_full_page(
     width: f64,
     height: f64,
     scale: f64,
     limits: &RenderLimits,
+    viewport_width: f64,
 ) -> RenderResult<()> {
+    let output_width = (width * scale).ceil() as u64;
+    let output_height = (height * scale).ceil() as u64;
+    if output_width > (limits.max_viewport_width as u64).max(limits.max_viewport_height as u64) {
+        let mut details =
+            json!({"max_width":limits.max_viewport_width,"max_height":limits.max_viewport_height});
+        if width > viewport_width {
+            details.as_object_mut().expect("details object").extend([
+                ("page_width".into(), json!(width.ceil())),
+                ("viewport_width".into(), json!(viewport_width.ceil())),
+                ("suggested_action".into(), json!("preserve_viewport_width")),
+            ]);
+        }
+        return Err(RenderError::new(
+            "output_dimensions_exceeded",
+            "This page is wider than your account limit.",
+            413,
+            false,
+        )
+        .details(details));
+    }
     if height > limits.max_full_page_height as f64 {
         return Err(RenderError::new(
             "page_too_tall",
@@ -572,7 +604,16 @@ fn ensure_full_page(
         )
         .details(json!({"max_full_page_height":limits.max_full_page_height})));
     }
-    ensure_dimensions(width, height, scale, limits)
+    if output_width * output_height > limits.max_pixels {
+        return Err(RenderError::new(
+            "pixel_limit_exceeded",
+            "The requested output exceeds the pixel limit.",
+            413,
+            false,
+        )
+        .details(json!({"max_pixels":limits.max_pixels})));
+    }
+    Ok(())
 }
 
 async fn load_lazy_content(
@@ -1469,12 +1510,50 @@ impl RenderEngine {
         let mut request = original_request.clone();
         apply_device_metrics(&mut request);
         let deadline = Duration::from_secs(limits.deadline_seconds);
-        tokio::time::timeout(
+        // The blocked-private flag and in-flight counter live out here so a
+        // dropped or errored pipeline can still have its cause remapped:
+        // Python turns any failure into subresource_not_public once a private
+        // subresource was intercepted, because that is the real cause.
+        let blocked_private = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (hosted_inflight_tx, hosted_inflight_rx) = tokio::sync::watch::channel(0usize);
+        let result = tokio::time::timeout(
             deadline,
-            self.render_inner(browser, &request, limits, profile_state),
+            self.render_inner(
+                browser,
+                &request,
+                limits,
+                profile_state,
+                blocked_private.clone(),
+                hosted_inflight_tx,
+            ),
         )
-        .await
-        .map_err(|_| {
+        .await;
+        if self.options.hosted {
+            // Drain validations still in flight before reading the flag. The
+            // cap exists only for a pipeline whose dropped future orphaned a
+            // validation; DNS resolution itself is bounded well below it.
+            let mut rx = hosted_inflight_rx.clone();
+            let _ = tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|n| *n == 0)).await;
+            if blocked_private.load(Ordering::SeqCst) {
+                let private_error = || {
+                    RenderError::new(
+                        "subresource_not_public",
+                        "The page attempted to load a private or non-public subresource.",
+                        400,
+                        false,
+                    )
+                };
+                match &result {
+                    Ok(Err(error)) if error.code != "subresource_not_public" => {
+                        return Err(private_error());
+                    }
+                    Ok(Ok(_)) => return Err(private_error()),
+                    Err(_) => return Err(private_error()),
+                    _ => {}
+                }
+            }
+        }
+        result.map_err(|_| {
             RenderError::new(
                 "render_timeout",
                 "The render exceeded its total deadline.",
@@ -1490,6 +1569,8 @@ impl RenderEngine {
         request: &RenderRequest,
         limits: &RenderLimits,
         profile_state: Option<&StorageState>,
+        blocked_private: Arc<std::sync::atomic::AtomicBool>,
+        hosted_inflight_tx: tokio::sync::watch::Sender<usize>,
     ) -> RenderResult<(RenderArtifact, Option<StorageState>)> {
         let public_urls = crate::net_policy::shared_validator();
         let target_url = request
@@ -1562,6 +1643,7 @@ impl RenderEngine {
             .await
             .map_err(map_pw)?;
         let mut context_guard = ContextGuard::new(&context);
+        context_guard.keepalive = video_temp;
         let tracing = if request.diagnostics.bundle && request.diagnostics.include_trace {
             let tracing = context.tracing().await.ok();
             if let Some(tracing) = &tracing {
@@ -1626,8 +1708,26 @@ impl RenderEngine {
             context.add_cookies(&cookies).await.map_err(map_pw)?;
         }
         let blocked_subresources = Arc::new(AtomicUsize::new(0));
-        let blocked_private = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (hosted_inflight_tx, hosted_inflight_rx) = tokio::sync::watch::channel(0usize);
+        let hosted_inflight_rx = hosted_inflight_tx.subscribe();
+        // A hosted render fails closed the moment a private subresource is
+        // known about, before whatever comes next can capture or persist it —
+        // the same gate Python runs at each of its pipeline points.
+        macro_rules! hosted_gate {
+            () => {
+                if self.options.hosted {
+                    let mut rx = hosted_inflight_rx.clone();
+                    let _ = rx.wait_for(|n| *n == 0).await;
+                    if blocked_private.load(Ordering::SeqCst) {
+                        return Err(RenderError::new(
+                            "subresource_not_public",
+                            "The page attempted to load a private or non-public subresource.",
+                            400,
+                            false,
+                        ));
+                    }
+                }
+            };
+        }
         let routing_needed = self.options.hosted
             || !request.headers.is_empty()
             || !request.network.block_url_patterns.is_empty()
@@ -1675,10 +1775,15 @@ impl RenderEngine {
                         if hosted {
                             inflight.send_modify(|n| *n += 1);
                             let public = validator.is_public(&url).await;
+                            // The flag must be visible before the count drops:
+                            // a gate that observes zero in flight must never
+                            // still read a stale false.
+                            if !public {
+                                private_flag.store(true, Ordering::SeqCst);
+                            }
                             inflight.send_modify(|n| *n -= 1);
                             if !public {
                                 counter.fetch_add(1, Ordering::SeqCst);
-                                private_flag.store(true, Ordering::SeqCst);
                                 route.abort(Some("blockedbyclient")).await?;
                                 return Ok(());
                             }
@@ -1760,10 +1865,12 @@ impl RenderEngine {
                         if hosted {
                             inflight.send_modify(|n| *n += 1);
                             let public = validator.is_public(socket.url()).await;
+                            if !public {
+                                private_flag.store(true, Ordering::SeqCst);
+                            }
                             inflight.send_modify(|n| *n -= 1);
                             if !public {
                                 counter.fetch_add(1, Ordering::SeqCst);
-                                private_flag.store(true, Ordering::SeqCst);
                                 socket
                                     .close(Some(
                                         playwright_rs::protocol::WebSocketRouteCloseOptions::default()
@@ -1916,17 +2023,8 @@ impl RenderEngine {
         if let Some(response) = navigation {
             navigation_status = Some(response.status());
         }
+        hosted_gate!();
         if self.options.hosted {
-            let mut rx = hosted_inflight_rx.clone();
-            let _ = rx.wait_for(|n| *n == 0).await;
-            if blocked_private.load(Ordering::SeqCst) {
-                return Err(RenderError::new(
-                    "subresource_not_public",
-                    "The page attempted to load a private or non-public subresource.",
-                    400,
-                    false,
-                ));
-            }
             if request.url.is_some() && !public_urls.is_public(&page.url()).await {
                 return Err(RenderError::new(
                     "redirect_not_public",
@@ -1969,34 +2067,12 @@ impl RenderEngine {
             })?;
         }
         self.wait(&page, &request, limits).await?;
-        if self.options.hosted {
-            let mut rx = hosted_inflight_rx.clone();
-            let _ = rx.wait_for(|n| *n == 0).await;
-            if blocked_private.load(Ordering::SeqCst) {
-                return Err(RenderError::new(
-                    "subresource_not_public",
-                    "The page attempted to load a private or non-public subresource.",
-                    400,
-                    false,
-                ));
-            }
-        }
+        hosted_gate!();
         if let Some(script) = visual_cleanup_script(&request.cleanup) {
             page.evaluate_expression(&script).await.map_err(map_pw)?;
         }
         self.run_actions(&page, &request, limits).await?;
-        if self.options.hosted {
-            let mut rx = hosted_inflight_rx.clone();
-            let _ = rx.wait_for(|n| *n == 0).await;
-            if blocked_private.load(Ordering::SeqCst) {
-                return Err(RenderError::new(
-                    "subresource_not_public",
-                    "The page attempted to load a private or non-public subresource.",
-                    400,
-                    false,
-                ));
-            }
-        }
+        hosted_gate!();
 
         if let Some(script) = visual_cleanup_script(&request.cleanup) {
             page.evaluate_expression(&script).await.map_err(map_pw)?;
@@ -2008,18 +2084,7 @@ impl RenderEngine {
             self.options.captcha_handler_command.as_deref(),
         )
         .await?;
-        if self.options.hosted {
-            let mut rx = hosted_inflight_rx.clone();
-            let _ = rx.wait_for(|n| *n == 0).await;
-            if blocked_private.load(Ordering::SeqCst) {
-                return Err(RenderError::new(
-                    "subresource_not_public",
-                    "The page attempted to load a private or non-public subresource.",
-                    400,
-                    false,
-                ));
-            }
-        }
+        hosted_gate!();
         let uses_cdp_capture = request.engine == BrowserEngine::Chromium
             && matches!(
                 request.output,
@@ -2058,6 +2123,7 @@ impl RenderEngine {
                 .await?;
             }
         }
+        hosted_gate!();
         if request.deterministic.enabled && request.deterministic.wait_for_fonts {
             page.evaluate_expression("() => document.fonts?.ready")
                 .await
@@ -2067,6 +2133,7 @@ impl RenderEngine {
         let mut matched_patterns = std::collections::HashSet::new();
         self.check_assertions(&page, &request, &failed_requests, &mut matched_patterns)
             .await?;
+        hosted_gate!();
 
         let mut artifact = if matches!(
             request.output,
@@ -2138,6 +2205,7 @@ impl RenderEngine {
             )
             .await?
         };
+        hosted_gate!();
         if request.side_outputs.as_ref().is_some_and(|v| !v.is_empty())
             || request
                 .image
@@ -2181,6 +2249,7 @@ impl RenderEngine {
                 RenderArtifact::new(certified, "application/zip", "vipercapture-certified.zip")
                     .with_metadata(artifact.metadata.clone());
         }
+        hosted_gate!();
         let saved_state = if request.save_profile {
             Some(context.storage_state(None).await.map_err(map_pw)?)
         } else {
@@ -2479,7 +2548,13 @@ impl RenderEngine {
                 page_width.max(request.viewport.width as f64)
             };
             height = page_height.max(request.viewport.height as f64);
-            ensure_full_page(width, height, request.viewport.device_scale_factor, limits)?;
+            ensure_full_page(
+                width,
+                height,
+                request.viewport.device_scale_factor,
+                limits,
+                request.viewport.width as f64,
+            )?;
         }
         let resizing = request.image.width.is_some() || request.image.height.is_some();
         let screenshot_output = if resizing
@@ -2935,12 +3010,12 @@ async fn introspect_browser_user_agent(browser: &Browser) -> Option<String> {
     UA.get_or_try_init(|| async {
         let introspect = async {
             let page = browser.new_page().await.ok()?;
-            let value: Value = page
+            let value = page
                 .evaluate::<(), Value>("() => navigator.userAgent", None)
                 .await
-                .ok()?;
+                .ok();
             page.close().await.ok();
-            let raw = value.as_str()?.to_string();
+            let raw = value?.as_str()?.to_string();
             Some(raw.replace("HeadlessChrome/", "Chrome/"))
         };
         introspect.await.ok_or(())
