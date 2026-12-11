@@ -639,14 +639,13 @@ async fn request_id_middleware(mut request: AxumRequest<axum::body::Body>, next:
         .get("x-request-id")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let id = if supplied.is_empty() {
-        format!("req_{}", Uuid::new_v4().simple())
-    } else {
+    // An id that fails the pattern is replaced, not rejected — the header is
+    // a convenience for correlation, never worth failing the request over.
+    let id = if valid_request_id(supplied) {
         supplied.to_string()
+    } else {
+        format!("req_{}", Uuid::new_v4().simple())
     };
-    if !valid_request_id(&id) {
-        return error_response(RenderError::new("request_id_invalid", "X-Request-Id must start with an alphanumeric character and use only letters, numbers, dot, underscore, colon, or dash.", 422, false).details(json!({"field":"X-Request-Id","constraint":"pattern"})), "req_invalid");
-    }
     if reserved_project_request_id(&id) {
         return error_response(
             RenderError::new(
@@ -4494,6 +4493,7 @@ pub fn router(state: AppState) -> Router {
         .route("/local/gpu-mode", post(set_local_gpu_mode))
         .route("/", get(index))
         .nest_service("/static", ServeDir::new("static"))
+        .fallback(not_found_fallback)
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -4505,7 +4505,6 @@ pub fn router(state: AppState) -> Router {
         ))
         .layer(middleware::from_fn(security_headers_middleware))
         .layer(middleware::from_fn(request_id_middleware))
-        .fallback(not_found_fallback)
         .with_state(state)
 }
 
