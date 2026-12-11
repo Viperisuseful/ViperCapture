@@ -2560,13 +2560,42 @@ impl RenderEngine {
                 page_width.max(request.viewport.width as f64)
             };
             height = page_height.max(request.viewport.height as f64);
-            ensure_full_page(
-                width,
-                height,
-                request.viewport.device_scale_factor,
-                limits,
-                request.viewport.width as f64,
-            )?;
+            if let Some(slices) = &request.slices {
+                // Slices encode incrementally, so the aggregate is never
+                // allocated: Python validates the width, the page height
+                // against the tall-page limit, and one slice against the
+                // viewport dimensions — not the full capture.
+                ensure_full_page(
+                    width,
+                    1.0,
+                    request.viewport.device_scale_factor,
+                    limits,
+                    request.viewport.width as f64,
+                )?;
+                if height > limits.max_full_page_height as f64 {
+                    return Err(RenderError::new(
+                        "page_too_tall",
+                        "The page is too tall to capture safely.",
+                        413,
+                        false,
+                    )
+                    .details(json!({"max_full_page_height":limits.max_full_page_height})));
+                }
+                ensure_dimensions(
+                    width,
+                    height.min(slices.height as f64),
+                    request.viewport.device_scale_factor,
+                    limits,
+                )?;
+            } else {
+                ensure_full_page(
+                    width,
+                    height,
+                    request.viewport.device_scale_factor,
+                    limits,
+                    request.viewport.width as f64,
+                )?;
+            }
         }
         let resizing = request.image.width.is_some() || request.image.height.is_some();
         let screenshot_output = if resizing
@@ -2798,6 +2827,16 @@ impl RenderEngine {
         let final_url = page.url();
         let (final_path, actual_duration_ms) = if request.full_page {
             // Synthetic scrolling video: one tall full-page capture animated by FFmpeg.
+            // Python validates the page dimensions before taking it — the
+            // capture is a single image as tall as the page.
+            let (page_width, page_height) = measure_page_dimensions(page).await?;
+            ensure_full_page(
+                page_width,
+                page_height,
+                1.0,
+                limits,
+                request.viewport.width as f64,
+            )?;
             let source_path = video_dir.join("full-page.png");
             let bytes = page
                 .screenshot(Some(
