@@ -35,15 +35,25 @@ install_rustup() {
         || fail "Rust installation failed; the output above has the details."
 }
 
+cargo_works() {
+    command -v cargo >/dev/null 2>&1 && cargo --version >/dev/null 2>&1
+}
+
 ensure_rust() {
-    # A rustup install from an earlier run may not be on this shell's PATH yet.
-    if ! command -v cargo >/dev/null 2>&1 && [ -f "$cargo_home/env" ]; then
+    # Prefer rustup's toolchain: a version-manager shim (mise, asdf) earlier
+    # on PATH can exist without a configured Rust and fail on every call.
+    if [ -x "$cargo_home/bin/cargo" ]; then
+        export PATH="$cargo_home/bin:$PATH"
+    fi
+    if ! cargo_works && [ -f "$cargo_home/env" ]; then
         . "$cargo_home/env"
     fi
-    if ! command -v cargo >/dev/null 2>&1; then
+    if ! cargo_works; then
         install_rustup
         . "$cargo_home/env"
+        export PATH="$cargo_home/bin:$PATH"
     fi
+    cargo_works || fail "cargo does not run after installing Rust. Open a new terminal and run the installer again."
     local minor
     minor="$(rust_minor)"
     if [ -z "$minor" ] || [ "$minor" -lt "$min_rust_minor" ]; then
@@ -71,17 +81,60 @@ ensure_linker() {
     fi
 }
 
+# cargo install <package> from the local checkout or the git ref.
+cargo_install() {
+    local package="$1"
+    if [ -n "$source_dir" ]; then
+        local path="$source_dir"
+        [ "$package" = "vipercapture-gui" ] && path="$source_dir/gui"
+        cargo install --locked --force --path "$path" --root "$prefix"
+    else
+        cargo install --locked --force --git "https://github.com/Viperisuseful/ViperCapture" --branch "$ref" --root "$prefix" "$package" 2>/dev/null \
+            || cargo install --locked --force --git "https://github.com/Viperisuseful/ViperCapture" --rev "$ref" --root "$prefix" "$package"
+    fi
+}
+
+link_command() {
+    local name="$1"
+    local target="$prefix/bin/$name"
+    local link="$bin_dir/$name"
+    # Never link a binary onto itself (bin_dir may be the cargo root's bin).
+    if [ "$(cd "$(dirname "$target")" && pwd -P)" = "$(cd "$bin_dir" && pwd -P)" ]; then
+        return
+    fi
+    ln -sfn "$target" "$link"
+}
+
 install_from_cargo() {
     mkdir -p "$bin_dir" "$prefix"
+    # cargo install builds under the system temp directory by default, which
+    # is a small tmpfs on many Linux systems; build next to the install.
+    local own_target=""
+    if [ -z "${CARGO_TARGET_DIR:-}" ]; then
+        export CARGO_TARGET_DIR="$prefix/build"
+        own_target=1
+    fi
     if [ -n "$source_dir" ]; then
         info "building from local checkout $source_dir (this takes a few minutes)"
-        cargo install --locked --path "$source_dir" --root "$prefix"
     else
         info "building from git ref $ref (this takes a few minutes)"
-        cargo install --locked --git "https://github.com/Viperisuseful/ViperCapture" --branch "$ref" --root "$prefix" 2>/dev/null \
-            || cargo install --locked --git "https://github.com/Viperisuseful/ViperCapture" --rev "$ref" --root "$prefix"
     fi
-    ln -sf "$prefix/bin/vipercapture" "$bin_dir/vipercapture"
+    cargo_install vipercapture || fail "building ViperCapture failed; the output above has the details."
+    link_command vipercapture
+
+    info "building the desktop capture studio"
+    if cargo_install vipercapture-gui; then
+        link_command vipercapture-gui
+    else
+        info "the desktop capture studio did not build; 'vipercapture gui' will open the web studio instead."
+        if [ "$(uname -s)" = "Linux" ]; then
+            info "it needs the Wayland/X11 development libraries, e.g. on Debian/Ubuntu:"
+            info "  sudo apt install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev libfontconfig-dev libssl-dev"
+        fi
+    fi
+    if [ -n "$own_target" ]; then
+        rm -rf "$CARGO_TARGET_DIR"
+    fi
 }
 
 ensure_linker
@@ -92,7 +145,11 @@ fi
 install_from_cargo
 
 info "installing browser binaries"
-"$bin_dir/vipercapture" install-browsers || info "browser installation deferred; run 'vipercapture install-browsers' before first use"
+"$prefix/bin/vipercapture" install-browsers || info "browser installation deferred; run 'vipercapture install-browsers' before first use"
 
 info "installed: $bin_dir/vipercapture"
-info "try: vipercapture capture https://example.com --output capture.png"
+case ":$PATH:" in
+    *":$bin_dir:"*) ;;
+    *) info "add $bin_dir to your PATH to run vipercapture from any terminal" ;;
+esac
+info "run 'vipercapture' to start it and open the console, or 'vipercapture gui' for the desktop studio"

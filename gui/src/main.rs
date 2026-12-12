@@ -436,6 +436,11 @@ fn main() {
         gpui::init(cx);
         let window_options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(1120.), px(760.)), cx)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("ViperCapture Studio".into()),
+                ..Default::default()
+            }),
+            app_id: Some("vipercapture".to_string()),
             ..Default::default()
         };
         gpui::open_window(window_options, cx, |window, cx| {

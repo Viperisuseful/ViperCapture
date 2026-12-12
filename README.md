@@ -42,13 +42,13 @@ On Windows PowerShell:
 irm https://raw.githubusercontent.com/Viperisuseful/ViperCapture/master/scripts/install.ps1 | iex
 ```
 
-Both installers build the Rust binary from source with Cargo. If Rust 1.95 or newer is missing, they install it through [rustup](https://rustup.rs) first, along with the Visual Studio C++ Build Tools on Windows (Linux needs a C compiler such as `build-essential`; macOS needs the Xcode Command Line Tools). They then place `vipercapture` in `~/.local/bin` on Linux/macOS or `%USERPROFILE%\.vipercapture\bin` on Windows (updating your user `PATH`), and run `vipercapture install-browsers` to download Chromium, Firefox, and WebKit. For a zero-build setup, use the Docker image instead.
+Both installers build the Rust binary from source with Cargo. If Rust 1.95 or newer is missing, they install it through [rustup](https://rustup.rs) first, along with the Visual Studio C++ Build Tools on Windows (Linux needs a C compiler such as `build-essential`; macOS needs the Xcode Command Line Tools). They also build the desktop capture studio (`vipercapture-gui`) when the platform's windowing libraries are present. They then place `vipercapture` in `~/.local/bin` on Linux/macOS or `%USERPROFILE%\.vipercapture\bin` on Windows (updating your user `PATH`), and run `vipercapture install-browsers` to download Chromium, Firefox, and WebKit. For a zero-build setup, use the Docker image instead.
 
-Run `vipercapture serve` (or `vipercapture` with no arguments). It starts the API at `http://127.0.0.1:8787/v1` and serves the web UI at `http://127.0.0.1:8787`. If you also build the companion `vipercapture-gui` binary (`cargo build --release -p vipercapture-gui`), `vipercapture gui` opens the GPU-accelerated desktop capture studio on Linux, macOS, and Windows.
+Run `vipercapture`. The first run downloads the browsers; every run starts the API at `http://127.0.0.1:8787/v1`, opens the web UI at `http://127.0.0.1:8787` in your browser, and stays attached until `Ctrl+C` (or `vipercapture kill` from another terminal). Running it again while a server is up just opens that server. `vipercapture gui` opens the GPU-accelerated desktop capture studio on Linux, macOS, and Windows, building it once if the installer could not, and falls back to the web studio when it cannot be built.
 
 | Command | Action |
 | --- | --- |
-| `vipercapture serve [--host HOST] [--port PORT]` | Start the HTTP API and web UI (default `http://127.0.0.1:8787`; running `vipercapture` with no subcommand starts `serve`). Set `VIPERCAPTURE_ADMIN_TOKEN` and `VIPERCAPTURE_CONTROL_SECRET` before binding a non-loopback `--host`. |
+| `vipercapture serve [--host HOST] [--port PORT]` | Start the HTTP API and web UI in the foreground without opening a browser (default `http://127.0.0.1:8787`). Set `VIPERCAPTURE_ADMIN_TOKEN` and `VIPERCAPTURE_CONTROL_SECRET` before binding a non-loopback `--host`. |
 | `vipercapture install-browsers` | Download the Chromium, Firefox, and WebKit browser builds used by the service. |
 | `vipercapture capture URL [--output FILE]` | Capture a URL, `--html`/`--html-file`, or `--markdown`/`--markdown-file` through the API and write it to `FILE` (also supports `--from-json`, `--preset`, `--format`, `--engine`, `--viewport`, `--cookie`, `--header`, `--proxy`, `--diagnostics`, `--click`, and `--js`). |
 | `vipercapture jobs list\|status\|logs\|cancel\|download` | List, inspect, read or follow logs for, cancel, or download async jobs under `/v1/jobs`. |
@@ -57,11 +57,12 @@ Run `vipercapture serve` (or `vipercapture` with no arguments). It starts the AP
 | `vipercapture baselines save\|list\|delete\|compare` | Manage project visual baselines under `/v1/baselines`. |
 | `vipercapture preset list\|show\|save\|delete` | Manage saved local capture presets. |
 | `vipercapture admin projects\|keys\|audit\|status` | Administer control-plane projects, API keys, audit logs, and operator status. |
-| `vipercapture gui` | Open the GPU-accelerated desktop capture studio (requires `vipercapture-gui`). |
-| `vipercapture kill` | Stop a running local ViperCapture server gracefully. |
+| `vipercapture gui` | Open the GPU-accelerated desktop capture studio, starting a background server if none is running. |
+| `vipercapture kill` | Stop every running local ViperCapture server, whatever its port (including 1.1.x servers). |
+| `vipercapture update` | Rebuild the CLI and the desktop studio from the latest release source. |
 | `vipercapture --version` (`-V`) | Print the installed ViperCapture version. |
 
-Upgrading from 1.1.x: run `vipercapture update` as before. The next `vipercapture` command sets up Rust if needed, builds the Rust binary once, and then runs it. After that, `vipercapture update` rebuilds from the latest source.
+Upgrading from 1.1.x: run `vipercapture update` as before. The next `vipercapture` command sets up Rust if needed, builds the Rust binary once, and then runs it; from then on the `vipercapture` command runs the binary directly and `vipercapture update` rebuilds from the latest source. Data stays in `~/.vipercapture`.
 
 ### Docker
 
