@@ -9,7 +9,7 @@ Set two separate random secrets of at least 32 bytes each:
 - **`VIPERCAPTURE_ADMIN_TOKEN`.** Authenticates administrator calls.
 - **`VIPERCAPTURE_CONTROL_SECRET`.** Encrypts stored browser profiles and keys API-token digests so rotating the admin token does not invalidate stored state.
 
-Once both are set, every `/v1`, `/take`, and `/compat` request requires either the admin token or a project API key. Create a project and its first key:
+Once both are set, every `/v1`, `/take`, and `/compat` request requires either the admin token or a project API key, except `GET /v1/render/signed` (checked by its HMAC signature) and `POST /v1/signed-url` (checked by the signing token). Create a project and its first key:
 
 ```bash
 curl -H "Authorization: Bearer $VIPERCAPTURE_ADMIN_TOKEN" \

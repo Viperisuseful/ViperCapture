@@ -2,7 +2,7 @@
 
 Last verified against public vendor documentation on 2026-08-09.
 
-This matrix compares documented workflows across ViperCapture OSS, ScreenshotOne, and Urlbox. "Yes" means this repository implements and tests the capability. "Partial" means the implementations differ. Vendor behavior can change; check the vendor links below for current details.
+This matrix compares documented workflows across ViperCapture OSS, ScreenshotOne, and Urlbox. "Yes" means this repository implements the capability. "Partial" means the implementations differ. Vendor behavior can change; check the vendor links below for current details.
 
 | Capability | ViperCapture OSS | ScreenshotOne | Urlbox |
 | --- | --- | --- | --- |

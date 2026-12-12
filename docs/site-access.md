@@ -22,7 +22,9 @@ curl http://127.0.0.1:8000/v1/render \
   }' --output report.png
 ```
 
-ViperCapture sends caller-supplied headers only to the exact origin of `url`. Redirects and cross-origin assets never receive the secret. Use persistent profiles for short-lived login sessions instead of copying a person's long-lived session into a request.
+ViperCapture adds caller-supplied headers only to requests for the exact origin of `url`, and cross-origin assets never receive them. Redirects are different: if the target answers with a redirect to another origin, the browser carries the headers to that origin too. Only send a secret to a URL whose redirects you control, or one that does not redirect off its origin.
+
+ViperCapture adds no identifying or signed header of its own. It uses the browser's default `User-Agent` unless the request sets `network.user_agent`, so allowlist your own secret header rather than expecting a built-in signature. Use persistent profiles for short-lived login sessions instead of copying a person's long-lived session into a request.
 
 ## Hand off from an external challenge tool
 

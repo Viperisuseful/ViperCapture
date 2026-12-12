@@ -6,7 +6,7 @@ You also need to configure TLS termination, host patching, alert delivery, objec
 
 ## Deploy the stack
 
-1. Copy `.env.example` to `.env`, pin `VIPERCAPTURE_VERSION`, and replace every placeholder. Generate each secret independently with `openssl rand -hex 32`.
+1. Copy `.env.example` to `.env`, pin `VIPERCAPTURE_VERSION` (1.3.0 or later; the withdrawn 1.2.x images are not published), and replace every placeholder. Generate each secret independently with `openssl rand -hex 32`.
 2. Install the private-address egress policy on the Linux Docker host:
 
    ```bash
@@ -23,7 +23,7 @@ You also need to configure TLS termination, host patching, alert delivery, objec
    curl --fail http://127.0.0.1:8080/ready
    ```
 
-4. Terminate HTTPS in a host reverse proxy, load balancer, or tunnel that forwards traffic only to `127.0.0.1:8080`. The front proxy must overwrite `X-Forwarded-For` with the connecting client address rather than appending to it. Nginx trusts only the pinned Docker host gateway at `172.31.0.1` for that header. Never expose the container port directly.
+4. Terminate HTTPS in a host reverse proxy, load balancer, or tunnel that forwards traffic only to `127.0.0.1:8080`. The front proxy must overwrite `X-Forwarded-For` with the connecting client address rather than appending to it. Nginx trusts that header only from `127.0.0.1` and the pinned Docker host gateway at `172.31.0.1`. Never expose the container port directly.
 5. Create one project and API key per customer or internal workload over an authenticated maintenance connection. Never share the admin token with callers.
 
 ViperCapture enforces per-project RPM and concurrency limits. Nginx adds a coarse per-IP ceiling against unauthenticated floods. Put upstream DDoS filtering in front of the host, because neither layer replaces network-level abuse protection.

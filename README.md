@@ -57,8 +57,18 @@ Run `vipercapture`. On Linux and macOS, open a new terminal first. The first run
 | `vipercapture profile`, `sign`, `verify`, `admin` | Manage encrypted browser profiles, mint signed URLs, verify `--certify` Ed25519 bundles, or administer control-plane projects and API keys. |
 | `vipercapture completion bash\|zsh\|fish\|powershell` | Print shell completion scripts. |
 | `vipercapture version` (`--version`, `-V`) | Print the installed ViperCapture version. |
-| `vipercapture update` | Download the latest release and keep your environment, `.env.local`, jobs, and presets. |
+| `vipercapture update` | Download the latest code from the `master` branch (or `VIPERCAPTURE_REF`) and keep your environment, `.env.local`, jobs, and presets. |
 | `vipercapture kill` | Stop all running local ViperCapture servers, menus, and workers. |
+
+### Upgrading from 1.2.x
+
+ViperCapture 1.2.0 to 1.2.2 were a short-lived Rust build. 1.3.0 returns to the Python implementation described here, and those releases have been withdrawn.
+
+- **1.2.2:** run `vipercapture update`. The installer removes the Rust binaries and puts the Python app back in `~/.vipercapture/app`.
+- **1.2.0 and 1.2.1:** `vipercapture update` cannot switch back from these builds. Re-run the install command above.
+- **1.1.x:** run `vipercapture update` as usual.
+
+The Python launcher serves on port `8000` again (the Rust build used `8787`), and the terminal capture menu is `vipercapture --gui` rather than `vipercapture gui`.
 
 ### Docker
 
