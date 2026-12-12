@@ -18,7 +18,7 @@ On Windows PowerShell:
 irm https://raw.githubusercontent.com/Viperisuseful/ViperCapture/master/scripts/install.ps1 | iex
 ```
 
-Both installers build the `vipercapture` binary from source with `cargo install --locked` and run `vipercapture install-browsers` to download Chromium, Firefox, and WebKit. Set `VIPERCAPTURE_REF` to install a specific git ref or `VIPERCAPTURE_SOURCE` to build from a local checkout.
+Both installers build the `vipercapture` binary (and, best effort, the `vipercapture-gui` desktop studio) from source with `cargo install --locked` and run `vipercapture install-browsers` to download Chromium, Firefox, and WebKit. Set `VIPERCAPTURE_REF` to install a specific git ref or `VIPERCAPTURE_SOURCE` to build from a local checkout.
 
 - On Linux and macOS, the installer symlinks `vipercapture` into `~/.local/bin` (override with `VIPERCAPTURE_BIN_DIR`). Ensure `~/.local/bin` is on your `PATH`.
 - On Windows PowerShell, the installer copies `vipercapture.exe` to `%USERPROFILE%\.vipercapture\bin` and adds it to your user `Path` (open a new terminal to pick it up).
@@ -29,7 +29,7 @@ Start the local server:
 vipercapture serve
 ```
 
-Running `vipercapture` with no arguments also starts `serve` on `http://127.0.0.1:8787`, exposing the API at `/v1` and the web UI at `/`. Press `Ctrl+C` (or run `vipercapture kill` from another terminal) to stop it.
+Running `vipercapture` with no arguments installs the browsers on first use, starts the service on `http://127.0.0.1:8787` (API at `/v1`, web UI at `/`), opens the web UI in your browser, and logs requests until you press `Ctrl+C` (or run `vipercapture kill` from another terminal). If a ViperCapture server is already listening there, it opens that one instead. Set `VIPERCAPTURE_NO_BROWSER=1` to skip opening the browser. Local data (jobs, schedules, cache, presets) lives in `~/.vipercapture` unless `VIPERCAPTURE_DATA_DIR` is set.
 
 ### Local commands
 
@@ -44,8 +44,9 @@ Running `vipercapture` with no arguments also starts `serve` on `http://127.0.0.
 | `vipercapture baselines save\|list\|delete\|compare` | Manage project visual baselines under `/v1/baselines`. |
 | `vipercapture preset list\|show\|save\|delete` | Manage saved local capture presets (`~/.vipercapture/presets.json`). |
 | `vipercapture admin projects\|keys\|audit\|status` | Manage control-plane projects, API keys, audit logs, and operator status. |
-| `vipercapture gui` | Open the GPU-accelerated desktop capture studio (requires the companion `vipercapture-gui` binary). |
-| `vipercapture kill` | Stop a running local ViperCapture server gracefully. |
+| `vipercapture gui` | Open the GPU-accelerated desktop capture studio (built on first use if missing; falls back to the web studio). |
+| `vipercapture kill` | Stop every running local ViperCapture server gracefully. |
+| `vipercapture update [--check]` | Rebuild the CLI and desktop studio from the latest release source. |
 | `vipercapture --version` (`-V`) | Print the installed ViperCapture version. |
 
 Global options `--server <URL>` (default `http://127.0.0.1:8787`) and `--api-key <TOKEN>` apply to all subcommands. When `--api-key` is omitted, the CLI reads `VIPERCAPTURE_API_KEY` and falls back to `VIPERCAPTURE_ADMIN_TOKEN`.
@@ -54,7 +55,7 @@ Before binding `vipercapture serve --host` to a non-loopback address, enable the
 
 ### Desktop capture studio (`gui`)
 
-`vipercapture gui` launches the optional GPU-accelerated desktop capture studio (`vipercapture-gui`), built with `gpui-kit`. It is a separate binary in the Cargo workspace and is not built by default by the one-line installer. Build it from a clone of the repository:
+`vipercapture gui` launches the optional GPU-accelerated desktop capture studio (`vipercapture-gui`), built with `gpui-kit`. It is a separate binary in the Cargo workspace. The one-line installers and `vipercapture update` build it next to `vipercapture`, and `vipercapture gui` builds it on first use when it is missing (set `VIPERCAPTURE_NO_GUI_BUILD=1` to skip that and open the web studio). To build it from a clone of the repository:
 
 ```bash
 cargo build --release -p vipercapture-gui
@@ -66,7 +67,7 @@ The studio checks `http://127.0.0.1:8787/health`, starts a local `vipercapture s
 
 ### Stop running instances
 
-`vipercapture kill` stops a running local API server gracefully by posting to `/__vipercapture__/shutdown` with the shutdown token generated on startup. When `VIPERCAPTURE_SHUTDOWN_TOKEN` is not set, `vipercapture serve` writes a random token to `<VIPERCAPTURE_DATA_DIR>/shutdown-token` (or the platform user data directory's `vipercapture/shutdown-token` when `VIPERCAPTURE_DATA_DIR` is unset), and `vipercapture kill` reads that same file. Pass `--server http://127.0.0.1:<port>` if your local server listens on a non-default port.
+`vipercapture kill` stops every local ViperCapture server. Each `vipercapture serve` writes a random shutdown token (unless `VIPERCAPTURE_SHUTDOWN_TOKEN` is set) to `<VIPERCAPTURE_DATA_DIR>/shutdown-token` and a runtime record with its address to `<VIPERCAPTURE_DATA_DIR>/runtime/`, so `kill` finds servers on any port. It posts the token to `/__vipercapture__/shutdown`, falls back to signalling the server process, and also stops 1.1.x Python servers. When nothing is running it says so and exits 0.
 
 ### Linux system libraries
 

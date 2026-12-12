@@ -88,17 +88,41 @@
     Info "using $(& rustc --version)"
     if ($env:VIPERCAPTURE_TOOLCHAIN_ONLY) { return }
 
+    function Install-Package($Package) {
+        if ($env:VIPERCAPTURE_SOURCE) {
+            $path = if ($Package -eq "vipercapture-gui") { Join-Path $env:VIPERCAPTURE_SOURCE "gui" } else { $env:VIPERCAPTURE_SOURCE }
+            cargo install --locked --force --path $path --root $Prefix | Out-Host
+        } else {
+            cargo install --locked --force --git "https://github.com/Viperisuseful/ViperCapture" --branch $Ref --root $Prefix $Package | Out-Host
+        }
+        return ($LASTEXITCODE -eq 0)
+    }
+
+    function Copy-Command($Name) {
+        $source = Join-Path $Prefix "bin\$Name"
+        $target = Join-Path $BinDir $Name
+        # BinDir may be the cargo root's own bin directory.
+        if ((Resolve-Path $source).Path -ne [IO.Path]::GetFullPath($target)) {
+            Copy-Item $source $target -Force
+        }
+    }
+
     if ($env:VIPERCAPTURE_SOURCE) {
         Info "building from local checkout $env:VIPERCAPTURE_SOURCE (this takes a few minutes)"
-        cargo install --locked --path $env:VIPERCAPTURE_SOURCE --root $Prefix
     } else {
         Info "building from git ref $Ref (this takes a few minutes)"
-        cargo install --locked --git "https://github.com/Viperisuseful/ViperCapture" --branch $Ref --root $Prefix
     }
-    if ($LASTEXITCODE -ne 0) { Fail "cargo install failed" }
+    if (-not (Install-Package "vipercapture")) { Fail "cargo install failed" }
 
     New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-    Copy-Item (Join-Path $Prefix "bin\vipercapture.exe") (Join-Path $BinDir "vipercapture.exe") -Force
+    Copy-Command "vipercapture.exe"
+
+    Info "building the desktop capture studio"
+    if (Install-Package "vipercapture-gui") {
+        Copy-Command "vipercapture-gui.exe"
+    } else {
+        Info "the desktop capture studio did not build; 'vipercapture gui' will open the web studio instead."
+    }
 
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     if ($userPath -notlike "*$BinDir*") {
@@ -110,5 +134,5 @@
     & (Join-Path $BinDir "vipercapture.exe") install-browsers
 
     Info "installed: $BinDir\vipercapture.exe"
-    Info "try: vipercapture capture https://example.com --output capture.png"
+    Info "run 'vipercapture' to start it and open the console, or 'vipercapture gui' for the desktop studio"
 }

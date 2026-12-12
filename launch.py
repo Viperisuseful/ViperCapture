@@ -96,19 +96,27 @@ def require_cargo() -> str:
     return cargo
 
 
-def cargo_install(cargo: str, rust_root: Path, source: list[str]) -> None:
+def cargo_install(cargo: str, rust_root: Path, source: list[str]) -> bool:
     # Build outside the app tree: cargo would otherwise leave >1 GB of
     # intermediate artifacts in <prefix>/app/target. Kept after a failure so a
     # retry is incremental, removed after a successful build.
     build_dir = rust_root.parent / "build"
     command = [
-        cargo, "install", "--locked", "--force", "--bin", "vipercapture",
+        cargo, "install", "--locked", "--force",
         "--root", str(rust_root), "--target-dir", str(build_dir), *source,
     ]
-    if subprocess.call(command) != 0:
+    return subprocess.call(command) == 0
+
+
+def install_all(cargo: str, rust_root: Path, source: list[str], gui_source: list[str]) -> None:
+    """Build the CLI (required) and the desktop studio (best effort)."""
+    if not cargo_install(cargo, rust_root, source):
         say("building ViperCapture failed; the output above has the details.")
         sys.exit(1)
-    shutil.rmtree(build_dir, ignore_errors=True)
+    say("building the desktop capture studio...")
+    if not cargo_install(cargo, rust_root, gui_source):
+        say("the desktop capture studio did not build; 'vipercapture gui' will open the web studio instead.")
+    shutil.rmtree(rust_root.parent / "build", ignore_errors=True)
 
 
 def install_browsers(binary: Path) -> None:
@@ -148,14 +156,15 @@ def main(args: list[str]) -> int:
             return 0
         ref = os.environ.get("VIPERCAPTURE_REF", "master")
         say(f"updating ViperCapture from {REPO_URL} ({ref})...")
-        cargo_install(require_cargo(), rust_root, ["--git", REPO_URL, "--branch", ref])
+        git = ["--git", REPO_URL, "--branch", ref]
+        install_all(require_cargo(), rust_root, [*git, "vipercapture"], [*git, "vipercapture-gui"])
         say("update complete.")
         return 0
 
     if not binary.is_file():
         say("finishing the upgrade to the Rust build of ViperCapture.")
         say("this one-time build takes a few minutes.")
-        cargo_install(require_cargo(), rust_root, ["--path", str(ROOT)])
+        install_all(require_cargo(), rust_root, ["--path", str(ROOT)], ["--path", str(ROOT / "gui")])
         install_browsers(binary)
         say("upgrade complete.")
 

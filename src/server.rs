@@ -552,8 +552,22 @@ async fn http_metrics_middleware(
         .get::<axum::extract::MatchedPath>()
         .map(|p| p.as_str().to_string())
         .unwrap_or_else(|| "unmatched".to_string());
+    let path = request.uri().path().to_string();
     let response = next.run(request).await;
     let status = response.status().as_u16().to_string();
+    if !(path.starts_with("/static/")
+        || path.starts_with("/assets/")
+        || matches!(
+            path.as_str(),
+            "/health" | "/ready" | "/__vipercapture__/identity"
+        ))
+    {
+        tracing::info!(
+            target: "vipercapture::requests",
+            "{method} {path} -> {status} ({} ms)",
+            started.elapsed().as_millis()
+        );
+    }
     state
         .metrics
         .inc(
@@ -4639,63 +4653,61 @@ async fn shutdown_endpoint(headers: axum::http::HeaderMap) -> axum::response::Re
 
 pub async fn serve(config: ServerConfig) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Generate the graceful-shutdown token unless the operator supplied one,
-    // and persist it for `vipercapture kill`.
-    if std::env::var("VIPERCAPTURE_SHUTDOWN_TOKEN").is_err() {
-        let token = uuid::Uuid::new_v4().simple().to_string();
-        let _ = SHUTDOWN_TOKEN.set(token.clone());
-        let data_dir = std::env::var("VIPERCAPTURE_DATA_DIR").unwrap_or_else(|_| {
-            directories::BaseDirs::new()
-                .map(|d| {
-                    d.data_dir()
-                        .join("vipercapture")
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .unwrap_or_else(|| ".vipercapture".into())
-        });
-        let dir = std::path::Path::new(&data_dir);
-        if std::fs::create_dir_all(dir).is_ok() {
-            let path = dir.join("shutdown-token");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                // mode() only bites at creation; a pre-existing looser file
-                // still needs its permissions tightened.
-                let _ = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(&path)
-                    .and_then(|mut file| {
-                        use std::io::Write;
-                        file.write_all(token.as_bytes())
-                    });
-                let _ = std::fs::set_permissions(
-                    &path,
-                    std::os::unix::fs::PermissionsExt::from_mode(0o600),
-                );
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = std::fs::write(&path, &token);
-            }
-        }
-    }
+    // and persist it with this server's address for `vipercapture kill`.
+    let token = std::env::var("VIPERCAPTURE_SHUTDOWN_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+    let _ = SHUTDOWN_TOKEN.set(token.clone());
     let bind = format!("{}:{}", config.host, config.port);
+    let (host, port) = (config.host.clone(), config.port);
+    // Bind before warming browsers so a busy port fails fast.
+    let listener = tokio::net::TcpListener::bind(&bind)
+        .await
+        .map_err(|e| format!("could not listen on {bind}: {e}"))?;
     let state = create_state(config).await?;
     let app = router(state);
-    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    crate::launcher::record_server(&host, port, &token);
     tracing::info!("ViperCapture listening on http://{bind}");
-    axum::serve(
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let mut stop_wait = stop_rx.clone();
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(async {
+    .with_graceful_shutdown(async move {
+        let _ = stop_wait.wait_for(|stop| *stop).await;
+    });
+    let signal = async move {
+        shutdown_signal().await;
+        tracing::info!("ViperCapture shutting down");
+        let _ = stop_tx.send(true);
+        // Open keep-alive connections get a moment to finish, then the
+        // process stops regardless so `kill` and Ctrl+C always take effect.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    };
+    let outcome = tokio::select! {
+        outcome = server => outcome.map_err(|e| e.into()),
+        _ = signal => Ok(()),
+    };
+    crate::launcher::clear_server_record();
+    outcome
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
         let _ = tokio::signal::ctrl_c().await;
-    })
-    .await?;
-    Ok(())
+    }
 }
 
 pub async fn serve_on(

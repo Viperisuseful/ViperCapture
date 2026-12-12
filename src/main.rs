@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 use vipercapture::cli::{self, CaptureArgs};
+use vipercapture::launcher;
 use vipercapture::server::{ServerConfig, serve};
 
 #[derive(Parser)]
@@ -65,19 +66,45 @@ enum Command {
     },
     /// Install Playwright browser binaries used by the service.
     InstallBrowsers,
-    /// Stop a running local API server gracefully.
+    /// Stop every running local ViperCapture server.
     Kill,
-    /// Open the desktop capture studio (requires the vipercapture-gui binary).
+    /// Open the desktop capture studio (built on first use if missing).
     Gui,
+    /// Rebuild ViperCapture from the latest release source.
+    Update {
+        /// Only report the installed version.
+        #[arg(long)]
+        check: bool,
+    },
 }
 
-#[tokio::main]
-async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+fn main() {
+    // Before the runtime starts: environment writes are only sound while
+    // this is the only thread.
+    vipercapture::launcher::prepare_process_env();
     let cli = Cli::parse();
-    let result = run(cli).await;
+    let serving = matches!(cli.command, None | Some(Command::Serve { .. }));
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new(if serving {
+            "warn,vipercapture=info"
+        } else {
+            "warn"
+        })
+    });
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .init();
+    if !matches!(cli.command, Some(Command::Update { .. })) {
+        launcher::migrate_legacy_shim();
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let result = runtime.block_on(run(cli));
+    // Do not wait on blocking tasks (stdin readers, browser drivers) at exit.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
     if let Err(error) = result {
         std::process::exit(cli::emit_error(&error));
     }
@@ -87,10 +114,10 @@ async fn run(cli: Cli) -> cli::CliResult<()> {
     let server = cli.server.clone();
     let api_key = cli::api_key(cli.api_key.as_deref());
     let key = api_key.as_deref();
-    match cli.command.unwrap_or(Command::Serve {
-        host: "127.0.0.1".into(),
-        port: 8787,
-    }) {
+    let Some(command) = cli.command else {
+        return launcher::cmd_launch("127.0.0.1".into(), 8787).await;
+    };
+    match command {
         Command::Serve { host, port } => serve(ServerConfig::from_env(host, port))
             .await
             .map_err(|e| cli::CliError::new(e.to_string())),
@@ -108,10 +135,9 @@ async fn run(cli: Cli) -> cli::CliResult<()> {
         Command::Baselines { command } => cli::cmd_baselines(&server, key, &command).await,
         Command::Preset { command } => cli::cmd_preset(&command).await,
         Command::Admin { command } => cli::cmd_admin(&server, key, &command).await,
-        Command::InstallBrowsers => playwright_rs::install_browsers(None)
-            .await
-            .map_err(|e| cli::CliError::new(e.to_string())),
-        Command::Kill => cli::cmd_kill(&server).await,
-        Command::Gui => cli::cmd_gui(),
+        Command::InstallBrowsers => launcher::install_browsers().await,
+        Command::Kill => launcher::cmd_kill(&server).await,
+        Command::Gui => launcher::cmd_gui(&server).await,
+        Command::Update { check } => launcher::cmd_update(check).await,
     }
 }
