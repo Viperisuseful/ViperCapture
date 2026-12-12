@@ -1,10 +1,10 @@
 # Self-host ViperCapture
 
-This repository holds the MIT-licensed rendering engine, web UI, CLI, desktop capture studio, JSON API, local and S3-compatible storage, schedules, signed delivery, diagnostics, and video pipeline. Managed cloud accounts, billing, credits, referrals, deployment configs, and production secrets live outside this repository.
+This repository holds the MIT-licensed rendering engine, web UI, CLI, terminal menu, JSON API, local and S3-compatible storage, schedules, signed delivery, diagnostics, and video pipeline. Managed cloud accounts, billing, credits, referrals, deployment configs, and production secrets live outside this repository.
 
 ## Install locally
 
-The installers set up Rust 1.95 or newer through [rustup](https://rustup.rs) when it is missing (with the Visual Studio C++ Build Tools on Windows; Linux needs a C compiler and macOS the Xcode Command Line Tools). Install a full FFmpeg build from your operating system package manager or the [FFmpeg download page](https://ffmpeg.org/download.html). Verify that `ffmpeg -encoders` lists `libvpx`, `libvpx-vp9`, and `libx264` (or set `VIPERCAPTURE_FFMPEG` to point to a full FFmpeg binary). Hardware GPU video encoding also requires the matching vendor encoder and driver. The Docker image includes FFmpeg and all browser runtime libraries.
+Install Python 3.11 or newer and a full FFmpeg build from your operating system package manager or the [FFmpeg download page](https://ffmpeg.org/download.html). Verify that `ffmpeg -encoders` lists `libvpx`, `libvpx-vp9`, and `libx264`. Hardware GPU video encoding also requires the matching vendor encoder and driver. The Docker image includes FFmpeg.
 
 On Linux or macOS:
 
@@ -18,74 +18,126 @@ On Windows PowerShell:
 irm https://raw.githubusercontent.com/Viperisuseful/ViperCapture/master/scripts/install.ps1 | iex
 ```
 
-Both installers build the `vipercapture` binary (and, best effort, the `vipercapture-gui` desktop studio) from source with `cargo install --locked` and run `vipercapture install-browsers` to download Chromium, Firefox, and WebKit. Set `VIPERCAPTURE_REF` to install a specific git ref or `VIPERCAPTURE_SOURCE` to build from a local checkout.
-
-- On Linux and macOS, the installer symlinks `vipercapture` into `~/.local/bin` (override with `VIPERCAPTURE_BIN_DIR`). Ensure `~/.local/bin` is on your `PATH`.
-- On Windows PowerShell, the installer copies `vipercapture.exe` to `%USERPROFILE%\.vipercapture\bin` and adds it to your user `Path` (open a new terminal to pick it up).
-
-Start the local server:
+On Windows PowerShell, the installer updates `Path` in the current session. On Linux and macOS, open a new terminal first, then run:
 
 ```bash
-vipercapture serve
+vipercapture
 ```
 
-Running `vipercapture` with no arguments installs the browsers on first use, starts the service on `http://127.0.0.1:8787` (API at `/v1`, web UI at `/`), opens the web UI in your browser, and logs requests until you press `Ctrl+C` (or run `vipercapture kill` from another terminal). If a ViperCapture server is already listening there, it opens that one instead. Set `VIPERCAPTURE_NO_BROWSER=1` to skip opening the browser. Local data (jobs, schedules, cache, presets) lives in `~/.vipercapture` unless `VIPERCAPTURE_DATA_DIR` is set.
+The first launch creates a virtual environment, installs Playwright Chromium, Firefox, and WebKit, starts the server, and opens the local web UI. Press Esc twice or Ctrl+C to stop it.
 
 ### Local commands
 
 | Command | Action |
 | --- | --- |
-| `vipercapture serve [--host HOST] [--port PORT]` | Start the HTTP API and web UI (default `http://127.0.0.1:8787`). |
-| `vipercapture install-browsers` | Download the Playwright Chromium, Firefox, and WebKit browser builds used by the service. |
-| `vipercapture capture URL [--output FILE]` | Capture a URL, `--html`/`--html-file`, or `--markdown`/`--markdown-file` through the API and print the saved path. |
-| `vipercapture jobs list\|status\|logs\|cancel\|download` | List, inspect, read or follow logs for, cancel, or download async jobs under `/v1/jobs`. |
-| `vipercapture schedules create\|list\|get\|update\|delete` | Manage five-field cron schedules under `/v1/schedules`. |
-| `vipercapture profiles create\|import\|delete` | Manage encrypted persistent browser profiles under `/v1/profiles`. |
-| `vipercapture baselines save\|list\|delete\|compare` | Manage project visual baselines under `/v1/baselines`. |
-| `vipercapture preset list\|show\|save\|delete` | Manage saved local capture presets (`~/.vipercapture/presets.json`). |
+| `vipercapture [--host HOST] [--port PORT]` | Start the local server and open the web UI (default `http://127.0.0.1:8000`). |
+| `vipercapture --gui [URL]` | Open the full-screen terminal capture menu in the same window. |
+| `vipercapture --one-window` | Keep the status view and request log in one terminal, useful over SSH. Windows always runs in one window. |
+| `vipercapture capture URL --output FILE` | Capture a URL through the API and print the saved path, or pass multiple URLs or `--urls-file` with `--output-dir`. |
+| `vipercapture version` (`--version`, `-V`) | Print the installed ViperCapture version (supports `--json`). |
+| `vipercapture status` | Check server health, readiness, GPU state, engines, and async jobs. |
+| `vipercapture logs` | Read or tail `~/.vipercapture/requests.log`. |
+| `vipercapture gpu status\|off\|auto` | Show or switch local GPU mode. |
+| `vipercapture preset list\|show\|save\|delete` | Manage saved local presets. |
+| `vipercapture diff` | Compare two images through `/v1/diff` and save a visual-diff ZIP. |
+| `vipercapture baseline save\|list\|delete\|compare` | Manage project visual baselines. |
+| `vipercapture bulk` | Submit a batch of async jobs to `/v1/jobs/bulk`. |
+| `vipercapture job list\|status\|logs\|cancel\|download` | List, inspect, read or follow logs for, cancel, or download async jobs under `/v1/jobs`. |
+| `vipercapture schedule create\|list\|get\|update\|delete` | Manage cron schedules. |
+| `vipercapture profile create\|import\|delete` | Manage encrypted browser profiles. |
+| `vipercapture sign` | Mint an HMAC-signed render URL through `/v1/signed-url`. |
+| `vipercapture verify BUNDLE` | Verify the Ed25519 signature, SHA-256 digests, and canonical manifest of a `--certify` ZIP bundle. |
 | `vipercapture admin projects\|keys\|audit\|status` | Manage control-plane projects, API keys, audit logs, and operator status. |
-| `vipercapture gui` | Open the GPU-accelerated desktop capture studio (built on first use if missing; falls back to the web studio). |
-| `vipercapture kill` | Stop every running local ViperCapture server gracefully. |
-| `vipercapture update [--check]` | Rebuild the CLI and desktop studio from the latest release source. |
-| `vipercapture --version` (`-V`) | Print the installed ViperCapture version. |
+| `vipercapture completion bash\|zsh\|fish\|powershell` | Print shell completion scripts. |
+| `vipercapture update [--check]` | Download the latest release while keeping your virtualenv, `.env.local`, saved jobs, and presets (`--check` exits 10 when an update is available). |
+| `vipercapture kill` | Stop all running ViperCapture API servers, menus, and background workers. |
 
-Global options `--server <URL>` (default `http://127.0.0.1:8787`) and `--api-key <TOKEN>` apply to all subcommands. When `--api-key` is omitted, the CLI reads `VIPERCAPTURE_API_KEY` and falls back to `VIPERCAPTURE_ADMIN_TOKEN`.
+Binding the launcher to a non-loopback `--host` fails unless `VIPERCAPTURE_ADMIN_TOKEN` is set in the environment or `.env.local`. `--host` and `--port` cannot be combined with `--gui`.
 
-Before binding `vipercapture serve --host` to a non-loopback address, enable the control plane (`VIPERCAPTURE_ADMIN_TOKEN` and `VIPERCAPTURE_CONTROL_SECRET`, at least 32 bytes each) or put the service behind an authenticated reverse proxy.
+`vipercapture update` runs the same Python updater on Linux, macOS, and Windows without sudo or a system package manager. On Windows, stop the running server before updating.
 
-### Desktop capture studio (`gui`)
+Store default `vipercapture capture` flags (such as `server`, `format`, `engine`, `full_page`, `output_dir`, and `preset`) and client credentials (`api_key`, `admin_token`, and `signing_token`) in `~/.vipercapture/config.toml`. `vipercapture capture` applies those defaults and accepts `--no-config` to ignore the file. Server-talking companion subcommands read `server` and their applicable token keys (`api_key`, `admin_token`, or `signing_token`) from `config.toml` and do not accept `--no-config`; `version`, `logs`, and `completion` do not read `config.toml`.
 
-`vipercapture gui` launches the optional GPU-accelerated desktop capture studio (`vipercapture-gui`), built with `gpui-kit`. It is a separate binary in the Cargo workspace. The one-line installers and `vipercapture update` build it next to `vipercapture`, and `vipercapture gui` builds it on first use when it is missing (set `VIPERCAPTURE_NO_GUI_BUILD=1` to skip that and open the web studio). To build it from a clone of the repository:
+### Terminal capture menu (`--gui`)
 
-```bash
-cargo build --release -p vipercapture-gui
-```
+`vipercapture --gui` opens a full-screen capture menu in the current terminal for all 11 output formats (`png`, `jpeg`, `webp`, `avif`, `pdf`, `gif`, `mp4`, `webm`, `html`, `markdown`, and `metadata`). It accepts an optional positional `URL` (or `--url URL`), `--viewport WIDTH HEIGHT` (default `1920 1080`), `--output-dir DIR`, `--server URL` to target an existing or remote server, and `--preset NAME` to load a saved preset at startup.
 
-On Linux, building `vipercapture-gui` requires system development headers for XKB, Vulkan, and Wayland (for example on Debian/Ubuntu: `libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev libwayland-dev`). Place `target/release/vipercapture-gui` next to `vipercapture` or on your `PATH`, then run `vipercapture gui`.
+The URL bar supports cursor movement, word jumps, clipboard paste, and persisted URL history stored in `~/.vipercapture/gui_history.json`.
 
-The studio checks `http://127.0.0.1:8787/health`, starts a local `vipercapture serve` process on demand if none is running, and provides controls for format (`png`, `jpeg`, `webp`, `avif`, `pdf`, `html`, `markdown`, `metadata`), viewport presets (HD, Full HD, Phone, Tablet, 2K, 4K), full-page capture, settle delay, and local capture history with previews.
+| Keybind | Action |
+| --- | --- |
+| `Left` / `Right` | Move the URL cursor |
+| `Ctrl+Left` / `Ctrl+Right` | Jump by word or URL segment |
+| `Home` / `Ctrl+A`, `End` / `Ctrl+E` | Move to the start or end of the URL |
+| `Backspace` / `Delete` | Delete before or at the cursor |
+| `Ctrl+W` / `Ctrl+U`, `Ctrl+V` | Delete word, clear URL, or paste from clipboard |
+| `Up` / `Down` | Cycle persisted URL history (`gui_history.json`) |
+| `Tab` / `Shift+Tab` | Cycle next or previous output format |
+| `Ctrl+P` | Toggle full page or viewport capture |
+| `Ctrl+R` | Cycle viewport and device presets |
+| `Ctrl+T` | Cycle color scheme (system, dark, light) |
+| `Ctrl+B` | Cycle browser engine (Chromium, Firefox, WebKit) |
+| `Ctrl+X` | Toggle page cleanup |
+| `Ctrl+D` | Cycle video duration or settle delay |
+| `Enter` | Capture the current URL |
+| `Ctrl+O` / `Ctrl+Y` | Open the last capture or copy its file path |
+| `Ctrl+G` | Open the Advanced and GPU drawer |
+| `Ctrl+F` | Open the saved Presets drawer |
+| `Ctrl+L` | Open the History drawer with inline PNG preview |
+| `F1` / `Ctrl+/` | Toggle the Help drawer |
+| `Esc` | Cancel an active capture, close a drawer, or quit |
+| `Ctrl+C` | Quit immediately |
+
+`--gui` reads `VIPERCAPTURE_ADMIN_TOKEN` and `VIPERCAPTURE_API_KEY` from its own process environment (unlike the child server, it does not load `.env.local`):
+
+- **Server started by `--gui`.** Sends `VIPERCAPTURE_ADMIN_TOKEN` when set, preferring it over `VIPERCAPTURE_API_KEY`.
+- **Already-running default local server (`http://127.0.0.1:8000` or loopback port `8000` over HTTP).** Sends `VIPERCAPTURE_API_KEY` when set and falls back to `VIPERCAPTURE_ADMIN_TOKEN`.
+- **Other `--server` URLs.** Non-default local `--server` URLs receive `VIPERCAPTURE_API_KEY` only (no admin token). Remote `--server` URLs receive `VIPERCAPTURE_API_KEY` only over HTTPS, and no credential over plain HTTP.
+
+`vipercapture capture` accepts the same flags on Linux, macOS, and Windows, and `vipercapture capture --help` lists them. On Linux and macOS, a server started by `capture` stores its data in `~/.vipercapture/data` with owner-only permissions, even if the repository checkout is group-writable.
 
 ### Stop running instances
 
-`vipercapture kill` stops every local ViperCapture server. Each `vipercapture serve` writes a random shutdown token (unless `VIPERCAPTURE_SHUTDOWN_TOKEN` is set) to `<VIPERCAPTURE_DATA_DIR>/shutdown-token` and a runtime record with its address to `<VIPERCAPTURE_DATA_DIR>/runtime/`, so `kill` finds servers on any port. It posts the token to `/__vipercapture__/shutdown`, falls back to signalling the server process, and also stops 1.1.x Python servers. When nothing is running it says so and exits 0.
+`vipercapture kill` stops every local API server, terminal menu, and background worker on Windows, macOS, and Linux. It sends an authenticated graceful-shutdown request to the API server and waits 30 seconds for active captures and browser processes to exit before forcing termination. Set `VIPERCAPTURE_KILL_GRACE_SECONDS` to any value from 5 to 300 seconds to change that timeout.
 
-### Linux system libraries
+### Terminal display
 
-On headless Linux systems, Playwright browser binaries require system shared libraries (fonts, GTK/NSS/Mesa/GStreamer libraries, and `xvfb`). If a browser fails to launch after `vipercapture install-browsers`, install the Playwright browser dependencies for your distribution (see the `Dockerfile` for the exact Debian 12 package list) or run the published Docker image, which bundles every browser dependency and FFmpeg.
+On Linux and macOS, Ghostty and Kitty open request logs in a second window and show a full-screen status view in the current window. ViperCapture renders the graphics logo in Kitty, Ghostty, iTerm2, WezTerm, foot, mlterm, and Contour. WezTerm uses the Kitty graphics protocol when `enable_kitty_graphics = true`, and the iTerm2 image protocol otherwise.
+
+Terminals without a reliably detectable graphics protocol, including Windows Terminal, show a two-tone block ASCII wordmark. Windows Terminal does not expose a supported Sixel capability or version variable. If your native or WSL terminal supports Sixel, set `VIPERCAPTURE_SIXEL=1` to opt in.
+
+On Ubuntu and other apt-based Linux distributions, the first launch may prompt for your password so Playwright can install system browser libraries. Other Linux distributions download only the browser binaries and leave system packages untouched.
+
+### Intel macOS (x86_64)
+
+[GHSA-jwv3-5hgf-82ww](https://github.com/advisories/GHSA-jwv3-5hgf-82ww) is fixed in `cryptography` 49.0.0. PyCA dropped Intel macOS wheels in that release ([changelog](https://cryptography.io/en/latest/changelog/#v49-0-0)). PyPI releases for [49.0.0](https://pypi.org/project/cryptography/49.0.0/#files), [50.0.0](https://pypi.org/project/cryptography/50.0.0/#files), and [50.0.1](https://pypi.org/project/cryptography/50.0.1/#files) ship `macosx_11_0_arm64` wheels and a source distribution only, with no `x86_64` or `universal2` wheel for CPython 3.11 or newer. The last Intel and `universal2` wheels belong to vulnerable 48.0.1. Do not install them.
+
+On Intel Macs, `launch.py` builds the official source distribution instead. Before installing dependencies, it checks for a C compiler, Rust 1.83.0 or newer, and a non-Apple OpenSSL prefix, then sets `OPENSSL_DIR` and `PKG_CONFIG_PATH` from Homebrew or MacPorts. If a build tool is missing, it exits with the [PyCA macOS build steps](https://cryptography.io/en/latest/installation/#building-cryptography-on-macos):
+
+```bash
+xcode-select --install
+brew install openssl@3 rust
+```
+
+With MacPorts, run `sudo port install openssl rust`. Rust is required only during the build. Linux, Windows, and Apple Silicon continue to use binary wheels (`cryptography>=50.0.0`).
 
 ### Run from a clone
 
-Clone the repository and build the release binary with Cargo (Rust 1.95 or newer):
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) if you want faster environment setup:
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+On Windows PowerShell, run `irm https://astral.sh/uv/install.ps1 | iex`. Then clone and launch:
 
 ```bash
 git clone https://github.com/Viperisuseful/ViperCapture.git
 cd ViperCapture
-cargo build --release
-./target/release/vipercapture install-browsers
-./target/release/vipercapture serve
+python launch.py
 ```
 
-The release binary is self-contained: the service, CLI, job workers, and scheduler ship in one executable. `vipercapture install-browsers` downloads the browser builds once; after that the service starts in well under a second.
+`python launch.py` runs the same startup path as `vipercapture`. When `uv` is on `PATH`, the launcher creates `.venv` and installs `requirements.txt` with `uv`. Otherwise it falls back to `venv` and `pip`. Set `VIPERCAPTURE_USE_UV=0` to force `pip` even when `uv` is installed.
 
 ### Run with Docker
 
@@ -98,16 +150,16 @@ docker compose up --build
 You can also pull the published container image from GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/viperisuseful/vipercapture:1.2.2
+docker pull ghcr.io/viperisuseful/vipercapture:1.3.0
 ```
 
-The container listens on port `8000` (`http://127.0.0.1:8000`) and stores data in `/data` (`VIPERCAPTURE_DATA_DIR=/data`). By default, Compose binds only to loopback and keeps queue state, encryption keys, schedules, cache entries, and local artifacts in a named volume. Review the production security section below before exposing the container to a network, and set separate `VIPERCAPTURE_ADMIN_TOKEN` and `VIPERCAPTURE_CONTROL_SECRET` values before serving multiple tenants.
+By default, Compose binds only to loopback and stores queue state, encryption keys, schedules, cache entries, and local artifacts in a named volume. Review the production security section below before exposing the container to a network, and set separate `VIPERCAPTURE_ADMIN_TOKEN` and `VIPERCAPTURE_CONTROL_SECRET` values before serving multiple tenants.
 
 ## Send render requests
 
-Start the service (`vipercapture serve`, listening on `http://127.0.0.1:8787`, or Docker on `http://127.0.0.1:8000`) before calling `vipercapture capture`. `vipercapture capture` prints the saved file path to stdout on success and one JSON object to stderr on failure. Exit code `0` means the command succeeded, `2` means it failed CLI validation, and `1` means the capture or network call failed.
+`vipercapture capture` prints each saved file path to stdout on success (or the job ID when using `--async --no-wait`) and one JSON object to stderr on failure. Exit code `0` means the command succeeded, `2` means it failed validation, and `1` means the capture or network call failed. `--full-page=false` and `--no-full-page` behave identically. Action flags (including `--action-wait-text` and `--js-file`) run in command-line order after `--wait` and `--delay-ms`.
 
-Useful capture flags include `--from-json` (base request JSON file or `-` for stdin; CLI flags override fields from the file), `--preset`, `--html`/`--html-file`, `--markdown`/`--markdown-file`, `--output` (`-o`), `--format`, `--engine`, `--viewport WIDTH HEIGHT`, `--scale`, `--device`, `--full-page true|false`, `--selector`, `--clip X Y W H`, `--wait`, `--wait-text`, `--css`/`--css-file`, `--header`, `--cookie`, `--proxy`, `--consent`, `--diagnostics true|false`, `--click`, `--js`, `--server`, and `--api-key`. Run `vipercapture capture --help` for the complete list. Pass `--server http://127.0.0.1:8000` when targeting the Docker container.
+Useful capture flags include `--from-json` (base request JSON or `-` for stdin), `--preset`, `--cookie-file` (Playwright JSON, Cookie-Editor JSON, Netscape `cookies.txt`, or `Cookie` header), `--urls-file` or multiple positional URLs, `--output-dir`, `--output-template`, `--retries` and `--retry-delay-ms`, `--async --no-wait`, `--open`, `--copy`, `--certify`, `--no-config`, and `--stop-server`. PowerShell and cmd accept the same flags; put them on one line if your shell does not treat a trailing backslash as a line continuation. When no local server is running, `capture` starts one and leaves it listening unless you pass `--stop-server`. Stop it later with `vipercapture kill`.
 
 Synchronous `POST /v1/render` calls return the artifact directly along with `X-Request-Id` and `X-ViperCapture-*` headers for queue time, render time, dimensions, navigation status, and cache outcome. See [Read diagnostic response headers](#read-diagnostic-response-headers).
 
@@ -147,11 +199,11 @@ With the project control plane enabled, `POST /v1/profiles/import` normalizes Pl
 
 ViperCapture detects blocking CAPTCHA and bot interstitials, but it never solves or bypasses them. This repository runs standard Playwright and does not claim a Cloudflare bypass. For Patchright and harder Turnstile challenge handling, see the separate [ViperCapture Stealth](https://github.com/Viperisuseful/ViperCapture-Stealth) fork (`0.1.0-beta`) and its [Stealth mode README section](https://github.com/Viperisuseful/ViperCapture-Stealth#stealth-mode--patchright). Stealth is not a universal Cloudflare bypass.
 
-The default `captcha.action` is `error`. Set `captcha.action` to `capture` to render the challenge page as displayed. Operators can also register an approved external command with `VIPERCAPTURE_CAPTCHA_HANDLER_COMMAND` and opt in per request with `captcha.action: "external"`. See the [platform guide](platform.md) for the stdin/exit-code contract and timeout behavior. An authorized caller can also complete an access flow outside ViperCapture with an independent tool and start a fresh render using short-lived, target-scoped session state. ViperCapture ships no provider integration, credentials, solver, or bypass service. If a site you control blocks the renderer, follow the least-privilege [Cloudflare and WAF authorization guide](site-access.md).
+The default `captcha.action` is `error`. Set `captcha.action` to `capture` to render the challenge page as displayed. Operators can also register an approved async handler with `VIPERCAPTURE_CAPTCHA_HANDLER_FACTORY` and opt in per request with `captcha.action: "external"`. See the [API guide](api.md) for the handler contract and timeout behavior. An authorized caller can also complete an access flow outside ViperCapture with an independent tool and start a fresh render using short-lived, target-scoped session state. ViperCapture ships no provider integration, credentials, solver, or bypass service. If a site you control blocks the renderer, follow the least-privilege [Cloudflare and WAF authorization guide](site-access.md).
 
 ## Configure storage and webhooks
 
-Set `VIPERCAPTURE_S3_BUCKET`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY` (plus optional `AWS_SESSION_TOKEN`) to write job results through the built-in S3-compatible adapter instead of local files. Cloudflare R2, MinIO, and Backblaze B2 also take `VIPERCAPTURE_S3_ENDPOINT_URL` and, when required by the provider, path-style addressing (`VIPERCAPTURE_S3_ADDRESSING_STYLE=path`). Use `docker-compose.s3.yml` for a local MinIO setup:
+Set `VIPERCAPTURE_S3_BUCKET` to write job results through the built-in S3 adapter instead of local files. The adapter uses standard AWS credential resolution. Cloudflare R2 and MinIO also need an endpoint URL and, when required by the provider, path-style addressing. Use `docker-compose.s3.yml` for a local MinIO setup:
 
 ```bash
 export MINIO_ROOT_PASSWORD='replace-with-at-least-a-long-random-secret'
@@ -171,9 +223,9 @@ JavaScript actions stay off unless you set `VIPERCAPTURE_ALLOW_SCRIPTS=1`. Rende
 ## Configure a production deployment
 
 - Put hosted mode behind a rate-limited reverse proxy.
-- Run one application process. All three engines warm in the background at boot: Chromium scales to a small pool controlled by `VIPERCAPTURE_BROWSER_POOL_SIZE` (about half of concurrency by default), and Firefox and WebKit warm one instance each (relaunching on demand if disconnected).
+- Run one application process. Chromium starts at boot and scales to a small process pool controlled by `VIPERCAPTURE_BROWSER_POOL_SIZE` (about half of concurrency by default). Firefox and WebKit start lazily on first request.
 - `VIPERCAPTURE_MAX_CONCURRENCY` defaults to a CPU-sized value from 2 to 8. Set it to `1` until you measure memory and swap use on large or full-page captures.
-- `VIPERCAPTURE_BROWSER_RECYCLE_RENDERS` defaults to `1000` (set to `0` for controlled diagnostics).
+- Keep `VIPERCAPTURE_BROWSER_RECYCLE_RENDERS=1000` so ViperCapture drains and replaces one browser process every 1,000 render attempts without pausing the rest of the pool. Set it to `0` only for controlled diagnostics.
 - Image cache entries expire after 24 hours by default (`VIPERCAPTURE_CACHE_TTL_SECONDS`).
 - Apply container or systemd memory, PID, and CPU limits.
 - Enforce host or container egress rules that block private IP ranges and cloud metadata endpoints.
@@ -198,7 +250,7 @@ VIPERCAPTURE_BROWSER_RECYCLE_RENDERS=1000
 VIPERCAPTURE_CACHE_TTL_SECONDS=86400
 ```
 
-Put them in the `.env` file beside `docker-compose.yml` or export them before running `cargo build --release && ./target/release/vipercapture serve`. `GET /app-config` reports the active limits, and ViperCapture enforces them across direct renders, async jobs, schedules, bulk jobs, and viewport packs. Output pixels are roughly `width * height * device_scale_factor^2`, and full-page height is measured after load.
+Put them in the `.env` file beside `docker-compose.yml` or export them before running `python launch.py`. `GET /app-config` reports the active limits, and ViperCapture enforces them across direct renders, async jobs, schedules, bulk jobs, and viewport packs. Output pixels are roughly `width * height * device_scale_factor^2`, and full-page height is measured after load.
 
 Never remove the pixel limit on an Internet-facing server. Combine it with an application memory cap, a request timeout, and low Chromium concurrency so one extreme page cannot exhaust the host.
 
@@ -216,7 +268,7 @@ GPU acceleration is off by default. On hosts with a supported GPU and driver, en
 VIPERCAPTURE_GPU_MODE=auto
 ```
 
-When GPU mode is enabled (`VIPERCAPTURE_GPU_MODE=auto`), Chromium launches with `--enable-gpu` and probes hardware compositing through the Chrome DevTools Protocol. On headless Linux hosts where graphics autodetection fails, try:
+Use `required` instead of `auto` to fail startup unless Chromium verifies hardware GPU compositing through the Chrome DevTools Protocol. On headless Linux hosts where graphics autodetection fails, try:
 
 ```bash
 VIPERCAPTURE_GPU_BACKEND=vulkan
@@ -232,9 +284,9 @@ The local web UI also provides a **GPU rendering** toggle. It drains active capt
 
 The open-source engine blocks detected page-level challenges by default. Set `proceed_on_captcha: true` to capture the visible challenge page as displayed. ViperCapture never solves or bypasses CAPTCHAs. For Patchright and harder Turnstile handling, use [ViperCapture Stealth](https://github.com/Viperisuseful/ViperCapture-Stealth) (`0.1.0-beta`), which is also not a universal Cloudflare bypass.
 
-Polling-based async jobs are on by default on Unix hosts and enforce the same rendering contract, SSRF checks, concurrency semaphore, and pixel ceilings as `/v1/render`. By default, ViperCapture stores encrypted job state and expiring artifacts under `.vipercapture` (or your configured `VIPERCAPTURE_DATA_DIR`, `/data` in Docker). Set `VIPERCAPTURE_ASYNC_JOBS=0` to disable them, or read [Async jobs](async-jobs.md) to configure retention, capacity, and S3-compatible storage.
+Polling-based async jobs are on by default on Unix hosts and enforce the same rendering contract, SSRF checks, concurrency semaphore, and pixel ceilings as `/v1/render`. By default, ViperCapture stores encrypted job state and expiring artifacts under `~/.vipercapture`. Set `VIPERCAPTURE_ASYNC_JOBS=0` to disable them, or read [Async jobs](async-jobs.md) to configure retention, capacity, and external providers.
 
-Schedules are on by default on Unix hosts. Because POSIX file modes do not create private Windows ACLs, `VIPERCAPTURE_SCHEDULES` defaults to `0` on Windows. On Windows, run Docker, keep schedules disabled, or opt in with `VIPERCAPTURE_ASYNC_JOBS=1` and `VIPERCAPTURE_SCHEDULES=1` while protecting `VIPERCAPTURE_DATA_DIR` with Windows ACLs.
+Schedules are on by default on Unix hosts. Because Python file modes do not create private Windows ACLs, `VIPERCAPTURE_SCHEDULES` defaults to `0` on Windows and the bundled SQLite schedule store refuses to start there. On Windows, use external providers or keep schedules disabled.
 
 ## Selectors and waits
 
@@ -274,26 +326,27 @@ Width and height report output pixels after applying the device scale factor.
 
 ## Verify an installation
 
-Run the unit tests, frontend build, and cross-browser smoke check:
+Run the frontend build and cross-browser smoke check:
 
 ```bash
-cargo test -p vipercapture
-cargo build --release --bin vipercapture
-./target/release/vipercapture install-browsers
+uv venv
+uv pip install -r requirements.txt
+.venv/bin/python -m playwright install --with-deps chromium firefox webkit
 npm ci --prefix frontend && npm run lint --prefix frontend && npm run build --prefix frontend
-./target/release/vipercapture serve --host 127.0.0.1 --port 8787 &
-python3 scripts/smoke.py --base-url http://127.0.0.1:8787
+.venv/bin/python scripts/smoke.py
 ```
 
-On Windows, use `target\release\vipercapture.exe` for the `install-browsers` and `serve` commands.
+Without `uv`, create the environment with `python -m venv .venv` and install packages with `.venv/bin/python -m pip install -r requirements.txt`, then run the same Playwright, frontend, and smoke commands.
 
-`scripts/smoke.py` uses only the Python standard library and checks Chromium, Firefox, WebKit, OpenAPI, health, metadata extraction, and multi-artifact bundles against a running server passed via `--base-url http://host:port`. For an authenticated deployment, set `VIPERCAPTURE_SMOKE_TOKEN` to an API key or administrator token.
+On macOS, omit `--with-deps`. On Windows, use `.venv\Scripts\python -m pip install -r requirements.txt` and `.venv\Scripts\python` for Playwright and smoke, and omit `--with-deps`.
+
+`scripts/smoke.py` starts a temporary local server and checks Chromium, Firefox, WebKit, OpenAPI, health, and output dimensions. Pass `--base-url http://host:port` to verify an already running deployment. For an authenticated deployment, set `VIPERCAPTURE_SMOKE_TOKEN` to an API key or administrator token.
 
 ## Related
 
 - [Full feature list](features.md)
 - [API and workflows](api.md)
-- [Async jobs and storage](async-jobs.md)
+- [Async jobs and queue providers](async-jobs.md)
 - [Projects, API keys, and observability](platform.md)
 - [Public API deployment example](../deploy/public-api/README.md)
 - [All docs](README.md)

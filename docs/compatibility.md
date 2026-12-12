@@ -39,8 +39,8 @@ This matrix compares documented workflows across ViperCapture OSS, ScreenshotOne
 | Deterministic visual testing and baseline store | Yes | Managed service | Managed service |
 | Project API keys, quotas, ownership, and audit log | Yes, operator opt-in | Managed | Managed |
 | Encrypted persistent browser profiles | Yes | Yes | Yes |
-| Prometheus metrics and structured logs | Yes | Vendor-managed | Vendor-managed |
-| Separate API and worker roles | Partial (`all`, `api`, and `worker` roles over shared SQLite and S3) | Vendor-managed | Vendor-managed |
+| Prometheus metrics and OTLP traces | Yes | Vendor-managed | Vendor-managed |
+| Separate API and distributed worker roles | Yes, provider-backed | Vendor-managed | Vendor-managed |
 | ScreenshotOne and Urlbox request adapters | Yes | Native | Native |
 | Certified artifact archive | Yes, Ed25519 manifest | Not compared | Yes |
 | Owner-authorized Cloudflare or WAF access | Yes: scoped header, profile, proxy, diagnostics, and rule guide | Managed | Managed |

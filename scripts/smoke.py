@@ -11,7 +11,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
 import time
 import zipfile
 from urllib.error import HTTPError, URLError
@@ -191,13 +190,12 @@ def main() -> int:
             port = available_port.getsockname()[1]
         base_url = f"http://127.0.0.1:{port}"
         data_directory = tempfile.TemporaryDirectory(prefix="vipercapture-smoke-")
-        binary = os.getenv("VIPERCAPTURE_BIN") or str(
-            Path(__file__).resolve().parent.parent / "target" / "debug" / "vipercapture"
-        )
         process = subprocess.Popen(
             [
-                binary,
-                "serve",
+                sys.executable,
+                "-m",
+                "uvicorn",
+                "vipercapture.main:app",
                 "--host",
                 "127.0.0.1",
                 "--port",
