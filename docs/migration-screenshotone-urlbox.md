@@ -4,8 +4,10 @@ ViperCapture uses a strict nested JSON contract and rejects unknown fields rathe
 
 For a staged cutover, use the compatibility endpoints:
 
-- **ScreenshotOne.** `GET /take` accepts common query options and authenticates with `access_key` or a Bearer token.
-- **Urlbox.** `POST /compat/urlbox/v1/render/sync` and `POST /compat/urlbox/v1/render/async` accept common POST options.
+- **ScreenshotOne.** `GET /take` accepts `url`, `format` (`jpg` becomes `jpeg`), `viewport_width`, `viewport_height`, `device_scale_factor`, `full_page`, `selector`, `delay` (seconds), `block_ads`, `block_cookie_banners` (hides banners), `dark_mode`, `reduced_motion`, `cache`, `image_quality`, and `access_key`. When project API keys are enabled (`VIPERCAPTURE_ADMIN_TOKEN`), it authenticates with a Bearer key or the `access_key` query key; otherwise `access_key` is accepted and ignored.
+- **Urlbox.** `POST /compat/urlbox/v1/render/sync` and `POST /compat/urlbox/v1/render/async` accept `url`, `format`, `width`, `height`, `retina` (device scale factor 2), `full_page`, `selector`, and `css`.
+
+Any other option returns HTTP 422 with `compatibility_options_invalid`; use the native `/v1/*` routes for the rest.
 
 Once traffic is stable, switch callers to native `/v1/*` routes to access every ViperCapture option.
 

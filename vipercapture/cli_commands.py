@@ -1653,7 +1653,7 @@ def cmd_job(argv: list[str]) -> int:
     p_logs.add_argument("--poll-ms", type=int, default=1500, help="Poll interval in milliseconds with --follow.")
     _add_common_client_flags(p_logs, include_timeout=True)
 
-    p_cancel = sub.add_parser("cancel", help="Cancel a queued or running async job.")
+    p_cancel = sub.add_parser("cancel", help="Cancel a queued async job.")
     p_cancel.add_argument("job_id", help="Job UUID.")
     _add_common_client_flags(p_cancel, include_timeout=True)
 

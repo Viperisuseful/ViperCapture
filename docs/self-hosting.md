@@ -49,12 +49,14 @@ The first launch creates a virtual environment, installs Playwright Chromium, Fi
 | `vipercapture verify BUNDLE` | Verify the Ed25519 signature, SHA-256 digests, and canonical manifest of a `--certify` ZIP bundle. |
 | `vipercapture admin projects\|keys\|audit\|status` | Manage control-plane projects, API keys, audit logs, and operator status. |
 | `vipercapture completion bash\|zsh\|fish\|powershell` | Print shell completion scripts. |
-| `vipercapture update [--check]` | Download the latest release while keeping your virtualenv, `.env.local`, saved jobs, and presets (`--check` exits 10 when an update is available). |
+| `vipercapture update [--check]` | Download the latest code from the `master` branch (or `VIPERCAPTURE_REF`) while keeping your virtualenv, `.env.local`, saved jobs, and presets (`--check` exits 10 when an update is available). |
 | `vipercapture kill` | Stop all running ViperCapture API servers, menus, and background workers. |
 
 Binding the launcher to a non-loopback `--host` fails unless `VIPERCAPTURE_ADMIN_TOKEN` is set in the environment or `.env.local`. `--host` and `--port` cannot be combined with `--gui`.
 
 `vipercapture update` runs the same Python updater on Linux, macOS, and Windows without sudo or a system package manager. On Windows, stop the running server before updating.
+
+Upgrading from the withdrawn 1.2.x Rust build: on 1.2.2, `vipercapture update` re-runs the installer, which removes the Rust binaries and reinstalls the Python app in `~/.vipercapture/app`. On 1.2.0 and 1.2.1, `update` cannot switch back; re-run the install command above. The Python launcher serves on port `8000` (the Rust build used `8787`), and the terminal menu is `vipercapture --gui`.
 
 Store default `vipercapture capture` flags (such as `server`, `format`, `engine`, `full_page`, `output_dir`, and `preset`) and client credentials (`api_key`, `admin_token`, and `signing_token`) in `~/.vipercapture/config.toml`. `vipercapture capture` applies those defaults and accepts `--no-config` to ignore the file. Server-talking companion subcommands read `server` and their applicable token keys (`api_key`, `admin_token`, or `signing_token`) from `config.toml` and do not accept `--no-config`; `version`, `logs`, and `completion` do not read `config.toml`.
 
@@ -94,7 +96,7 @@ The URL bar supports cursor movement, word jumps, clipboard paste, and persisted
 - **Already-running default local server (`http://127.0.0.1:8000` or loopback port `8000` over HTTP).** Sends `VIPERCAPTURE_API_KEY` when set and falls back to `VIPERCAPTURE_ADMIN_TOKEN`.
 - **Other `--server` URLs.** Non-default local `--server` URLs receive `VIPERCAPTURE_API_KEY` only (no admin token). Remote `--server` URLs receive `VIPERCAPTURE_API_KEY` only over HTTPS, and no credential over plain HTTP.
 
-`vipercapture capture` accepts the same flags on Linux, macOS, and Windows, and `vipercapture capture --help` lists them. On Linux and macOS, a server started by `capture` stores its data in `~/.vipercapture/data` with owner-only permissions, even if the repository checkout is group-writable.
+`vipercapture capture` accepts the same flags on Linux, macOS, and Windows, and `vipercapture capture --help` lists them. On Linux and macOS, a server started by `capture` stores its data in `~/.vipercapture/data` with owner-only permissions, even if the repository checkout is group-writable. A server started by `vipercapture` itself uses `~/.vipercapture`, so jobs and cache entries depend on which command started the server unless you set `VIPERCAPTURE_DATA_DIR`.
 
 ### Stop running instances
 
@@ -172,7 +174,7 @@ For captures that must survive a dropped connection, submit the same render payl
 | `POST /v1/signed-url` | Mint an expiring HMAC render link |
 | `GET /v1/render/signed` | Render through a verified signed link |
 | `POST /v1/diff` | Compare two images and download a deterministic report ZIP |
-| `PUT/GET/POST /v1/baselines` | Store project baselines and compare review bundles |
+| `PUT/GET/POST/DELETE /v1/baselines` | Store project baselines and compare review bundles |
 | `POST/DELETE /v1/profiles` | Manage encrypted Playwright storage-state profiles |
 | `POST /v1/profiles/import` | Import pasted `Cookie` headers or browser-exported session files |
 | `GET /take` | ScreenshotOne-compatible common-options adapter |

@@ -54,7 +54,8 @@ Keep the engine's security boundaries intact: public HTTP and HTTPS targets in h
 | `vipercapture/render_errors.py` | Stable API error envelopes |
 | `vipercapture/async_jobs.py` | Provider-neutral queue contracts and worker lifecycle |
 | `vipercapture/async_job_providers.py` | Bundled SQLite and filesystem adapters |
-| `templates/` and `static/` | Local browser interface |
+| `frontend/` | React source for the web UI; `npm run build --prefix frontend` writes the bundle to `static/app` |
+| `templates/` and `static/` | Local browser interface, including the built `static/app` bundle (commit it after rebuilding; CI fails if it is stale) |
 
 ## Check a change
 

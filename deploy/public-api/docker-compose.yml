@@ -27,6 +27,9 @@ services:
     image: ghcr.io/viperisuseful/vipercapture:${VIPERCAPTURE_VERSION:?set VIPERCAPTURE_VERSION}
     environment:
       VIPERCAPTURE_HOSTED: "1"
+      # The renderer has no published port and nginx returns 404 for /metrics,
+      # so Prometheus can scrape the internal listener without a token.
+      VIPERCAPTURE_METRICS_PUBLIC: "1"
       VIPERCAPTURE_PUBLIC_URL: ${VIPERCAPTURE_PUBLIC_URL:?set VIPERCAPTURE_PUBLIC_URL}
       VIPERCAPTURE_ADMIN_TOKEN: ${VIPERCAPTURE_ADMIN_TOKEN:?set VIPERCAPTURE_ADMIN_TOKEN}
       VIPERCAPTURE_CONTROL_SECRET: ${VIPERCAPTURE_CONTROL_SECRET:?set VIPERCAPTURE_CONTROL_SECRET}

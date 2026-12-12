@@ -231,7 +231,7 @@ Schedules accept five-field cron expressions. ViperCapture calculates the next r
 
 ## Create signed links
 
-Set a random secret of at least 32 bytes in `VIPERCAPTURE_SIGNING_SECRET` and a separate token in `VIPERCAPTURE_SIGNING_ADMIN_TOKEN`, then mint a link:
+Set a random secret of at least 32 bytes in `VIPERCAPTURE_SIGNING_SECRET` and a separate token in `VIPERCAPTURE_SIGNING_ADMIN_TOKEN`, then mint a link. If `VIPERCAPTURE_SIGNING_ADMIN_TOKEN` is unset, `POST /v1/signed-url` accepts the signing secret itself as the Bearer token, so set a separate token whenever callers should not hold the secret:
 
 ```bash
 curl http://127.0.0.1:8000/v1/signed-url?ttl_seconds=3600 \
@@ -244,7 +244,7 @@ The returned GET URL carries a canonical base64url payload, an absolute expiry, 
 
 ## Verify webhooks
 
-ViperCapture sends webhook bodies as canonical compact JSON. Verify `X-ViperCapture-Webhook-Signature` over `timestamp + "." + raw_body`:
+ViperCapture sends webhook bodies as canonical compact JSON. Each request carries `X-ViperCapture-Webhook-Timestamp`, `X-ViperCapture-Webhook-Signature`, and `X-ViperCapture-Webhook-Id` (the job ID). Verify the signature over the timestamp header, a `.`, and the raw body:
 
 ```python
 import hashlib, hmac
@@ -257,7 +257,7 @@ expected = "v1=" + hmac.new(
 assert hmac.compare_digest(expected, signature_header)
 ```
 
-Callbacks carry a stable event ID, never follow redirects, and retry bounded transport, HTTP 429, and 5xx errors. A failed callback never rerenders or alters a completed job. ViperCapture resolves DNS once per delivery attempt and pins the socket to the validated IP address while keeping the original `Host` header and TLS SNI. Each terminal job transition creates an encrypted outbox row atomically, so undelivered webhooks stay queued across restarts until acknowledged.
+Callbacks carry a stable event ID, never follow redirects, and retry bounded transport, HTTP 429, and 5xx errors. A failed callback never rerenders or alters a completed job. ViperCapture resolves DNS once per delivery, then pins each HTTP try to one of the validated IP addresses while keeping the original `Host` header and TLS SNI. Each terminal job transition creates an encrypted outbox row atomically, so undelivered webhooks stay queued across restarts until acknowledged.
 
 ## Configure S3-compatible storage
 
@@ -266,7 +266,7 @@ Set `VIPERCAPTURE_S3_BUCKET` to enable S3-compatible artifact storage. Optional 
 | Variable | Purpose |
 | --- | --- |
 | `VIPERCAPTURE_S3_ENDPOINT_URL` | Endpoint URL for Cloudflare R2, MinIO, Backblaze B2, or another compatible store |
-| `VIPERCAPTURE_S3_REGION` | Provider region; defaults to `us-east-1` |
+| `VIPERCAPTURE_S3_REGION` | Provider region; unset uses the AWS SDK's region lookup (`AWS_REGION`, `AWS_DEFAULT_REGION`, or the AWS config file) |
 | `VIPERCAPTURE_S3_ADDRESSING_STYLE` | `auto`, `virtual`, or `path` |
 | `VIPERCAPTURE_S3_PREFIX` | Object key prefix |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Standard AWS SDK credentials |
