@@ -1,10 +1,10 @@
 # Features
 
-ViperCapture is a self-hosted browser rendering engine with a JSON API, CLI, desktop capture studio, and web UI. This page lists what the open-source engine supports.
+ViperCapture is a self-hosted browser rendering engine with a JSON API, CLI, terminal menu, and web UI. This page lists what the open-source engine supports.
 
 ## Rendering and outputs
 
-- **Three browser engines.** Render with Chromium, Firefox, or WebKit in a fresh isolated context per request. All three engines warm in the background at startup (Chromium in a managed pool, Firefox and WebKit one instance each) and relaunch on demand if disconnected.
+- **Three browser engines.** Render with Chromium, Firefox, or WebKit in a fresh isolated context per request. Chromium starts in a managed pool; Firefox and WebKit start on first use.
 - **Images, PDFs, HTML, Markdown, and metadata.** Output PNG, JPEG, WebP, AVIF, PDF with explicit structure-tag control, rendered HTML, Markdown, or JSON metadata with structured CSS-selector extraction.
 - **Video and animations.** Record timed viewport or full-page WebM, MP4, and GIF output with configurable frame rate and bitrate, transparent padding where supported, and optional GPU encoding with software fallback.
 - **Flexible inputs and framing.** Render a URL, raw HTML, or Markdown. Capture the full page, the viewport, a matched element, a rectangular clip, sectioned full-page slices, or two to three named viewports in one ZIP.
@@ -30,10 +30,10 @@ ViperCapture is a self-hosted browser rendering engine with a JSON API, CLI, des
 ## Security, control plane, and operations
 
 - **Projects, keys, and profiles.** Enable the optional control plane for hashed API keys with scoped permissions, per-project rate and concurrency limits, resource ownership, encrypted persistent browser profiles, portable browser-session imports, and audit logs.
-- **Process roles and observability.** Run combined single-process installs (`all`) or separate `api` and `worker` roles via `VIPERCAPTURE_ROLE`. Export Prometheus metrics at `GET /metrics` and configure structured `tracing` logs with `RUST_LOG`.
+- **Distributed roles and observability.** Run combined single-process installs or split `api` and `worker` roles over shared external providers. Export Prometheus metrics at `GET /metrics` and OpenTelemetry traces over OTLP.
 - **Compatibility adapters.** Accept common ScreenshotOne requests at `GET /take` and Urlbox requests at `POST /compat/urlbox/v1/render/{sync,async}`.
 - **Safety boundaries.** Enforce bounded concurrency, output and pixel limits, request deadlines, client-disconnect cancellation, consistent error envelopes, and hosted-mode SSRF, redirect, and subresource checks.
-- **CLI and desktop capture studio.** Run `vipercapture capture` with `--from-json`, saved presets, URL/HTML/Markdown inputs, headers, cookies, proxies, actions, and `--diagnostics`. Manage the service and API with `serve`, `install-browsers`, `jobs`, `schedules`, `profiles`, `baselines`, `preset`, `admin`, `kill`, and `gui`, or build the companion `vipercapture-gui` binary for a GPU-accelerated desktop capture studio with viewport presets and local history previews.
+- **Full CLI and terminal menu.** Run `vipercapture capture` with `--from-json`, saved presets, multi-URL batches, cookie files, retries, `--async --no-wait`, and `~/.vipercapture/config.toml` defaults. Use 15 companion subcommands (`version`, `status`, `logs`, `gpu`, `preset`, `diff`, `baseline`, `bulk`, `job`, `schedule`, `profile`, `sign`, `verify`, `admin`, and `completion`) or the `--gui` terminal menu covering all 11 output formats with drawers, persisted history, and inline PNG previews.
 - **Deployment assets.** Ships with a local web UI, Docker Compose, an n8n workflow, a Terraform module, and a hardened public API deployment example.
 
 ## Stability
@@ -44,6 +44,6 @@ Version 1.0 is the first stable release. The documented JSON contract follows se
 
 - [Self-hosting and local setup](self-hosting.md)
 - [API and workflows](api.md)
-- [Async jobs and storage](async-jobs.md)
+- [Async jobs and queue providers](async-jobs.md)
 - [Projects, API keys, and observability](platform.md)
 - [All docs](README.md)

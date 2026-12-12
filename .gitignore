@@ -39,5 +39,5 @@ ehthumbs.db
 *.swo
 *~
 
-# Rust
-target/
+# Rust build output left over from the 1.2.x branch
+/target/
