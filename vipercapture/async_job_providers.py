@@ -970,10 +970,17 @@ class SQLiteJobStore:
             if cursor is not None:
                 cursor_created_at = _epoch(cursor[0])
                 cursor_id = cursor[1]
+                # Ties on created_at (common with coarse clocks such as
+                # Windows') are broken by insertion order. A cursor whose job
+                # has since been deleted falls back to comparing ids.
                 clauses.append(
-                    "(created_at < ? OR (created_at = ? AND id < ?))"
+                    "(created_at < ? OR (created_at = ? AND CASE "
+                    "WHEN (SELECT rowid FROM async_jobs WHERE id = ?) IS NULL THEN id < ? "
+                    "ELSE rowid < (SELECT rowid FROM async_jobs WHERE id = ?) END))"
                 )
-                params.extend([cursor_created_at, cursor_created_at, cursor_id])
+                params.extend(
+                    [cursor_created_at, cursor_created_at, cursor_id, cursor_id, cursor_id]
+                )
             where_sql = f"WHERE {' AND '.join(clauses)} " if clauses else ""
             params.append(limit)
             rows = connection.execute(
@@ -985,7 +992,7 @@ class SQLiteJobStore:
                 "media_type, filename, artifact_bytes, result_expires_at, "
                 "queue_ms, render_ms, error_code, error_message, error_retryable "
                 f"FROM async_jobs {where_sql}"
-                "ORDER BY created_at DESC, id DESC LIMIT ?",
+                "ORDER BY created_at DESC, rowid DESC LIMIT ?",
                 tuple(params),
             ).fetchall()
             connection.execute("COMMIT")
