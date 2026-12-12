@@ -715,7 +715,7 @@ class SQLiteJobStore:
                 SELECT * FROM async_jobs
                 WHERE status = 'queued' AND available_at <= ?
                   AND queue_expires_at > ? AND attempt_count < ?
-                ORDER BY created_at, id
+                ORDER BY created_at, rowid
                 LIMIT 1
                 """,
                 (current, current, max_attempts),
